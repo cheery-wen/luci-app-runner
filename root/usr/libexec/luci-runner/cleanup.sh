@@ -161,19 +161,9 @@ cleanup_on_exit() {
 		rm -rf "$CLEANUP_LOCK_DIR"
 	fi
 }
-on_int() {
-	trap - EXIT INT TERM
-	cleanup_on_exit
-	exit 130
-}
-on_term() {
-	trap - EXIT INT TERM
-	cleanup_on_exit
-	exit 143
-}
 trap cleanup_on_exit EXIT
-trap on_int INT
-trap on_term TERM
+trap 'trap - EXIT INT TERM; cleanup_on_exit; exit 130' INT
+trap 'trap - EXIT INT TERM; cleanup_on_exit; exit 143' TERM
 
 if [ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]; then
 	printf '{"ok":false,"error":"系统正在卸载中，已中止清理。"}\n'
