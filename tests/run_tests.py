@@ -1515,4 +1515,98 @@ assert 'write_meta_locked "terminated" "$_ot_rc"' in tw_f
 assert 'cat /tmp/luci-runner/.uninstalling 2>/dev/null' in mk_f and '-rw-------' in mk_f
 print("   OK: Makefile prerm, luci.runner diagnostics & cleanup.sh ShellCheck fixes verified")
 
+
+print("60. Testing Makefile prerm .uninstalling barrier failure scenarios (create/write, chmod, mv, readback, symlinks, perm)...")
+mk_prerm_raw = (BASE / "Makefile").read_text(encoding="utf-8").split("define Package/$(PKG_NAME)/prerm\n")[1].split("\nendef")[0]
+mk_prerm_sh = mk_prerm_raw.replace("$$", "$")
+# Strip final rpcd reload / luci cache cleanup lines for isolated testing
+mk_prerm_sh = mk_prerm_sh.replace("/etc/init.d/rpcd reload", "true")
+
+scenarios = [
+    "ro_dir",
+    "chmod_fail",
+    "mv_fail",
+    "readback_fail",
+    "uninstalling_symlink",
+    "tmp_symlink",
+    "perm_fail",
+]
+for sc in scenarios:
+    with tempfile.TemporaryDirectory() as pr_tmp:
+        pr_base = Path(pr_tmp)
+        pr_root = pr_base / "runner"
+        (pr_root / "tasks" / "aaaa1111bbbb2222").mkdir(parents=True)
+        (pr_root / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text('{"status":"success","pid":0,"pgid":0,"proc_start":"0"}', encoding="utf-8")
+        (pr_root / "uploads" / "1111222233334444").mkdir(parents=True)
+        (pr_root / "uploads" / "1111222233334444" / "keep.txt").write_text("keep", encoding="utf-8")
+        (pr_root / "work" / "aaaa1111bbbb2222").mkdir(parents=True)
+        (pr_root / "work" / "aaaa1111bbbb2222" / "keep.txt").write_text("keep", encoding="utf-8")
+
+        bin_wrap = pr_base / "bin"
+        bin_wrap.mkdir()
+        real_chmod = shutil.which("chmod") or "/bin/chmod"
+        real_mv = shutil.which("mv") or "/bin/mv"
+        real_cat = shutil.which("cat") or "/bin/cat"
+        real_ls = shutil.which("ls") or "/bin/ls"
+
+        if sc == "chmod_fail":
+            w = bin_wrap / "chmod"
+            w.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            w.chmod(0o755)
+        elif sc == "mv_fail":
+            w = bin_wrap / "mv"
+            w.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            w.chmod(0o755)
+        elif sc == "readback_fail":
+            w = bin_wrap / "cat"
+            w.write_text(
+                f"#!/bin/sh\ncase \"$1\" in *\.uninstalling) echo 'wrong_owner'; exit 0 ;; esac\nexec {real_cat} \"$@\"\n",
+                encoding="utf-8",
+            )
+            w.chmod(0o755)
+        elif sc == "perm_fail":
+            w = bin_wrap / "ls"
+            w.write_text(
+                f"#!/bin/sh\ncase \"$*\" in *\.uninstalling*) echo '-rw-r--r-- 1 root root 10 Jan 1 00:00 .uninstalling'; exit 0 ;; esac\nexec {real_ls} \"$@\"\n",
+                encoding="utf-8",
+            )
+            w.chmod(0o755)
+        elif sc == "uninstalling_symlink":
+            os.symlink("/nonexistent/target_u", pr_root / ".uninstalling")
+        elif sc == "tmp_symlink":
+            os.symlink("/nonexistent/target_tmp", pr_root / ".uninstalling.tmp")
+
+        sc_script = mk_prerm_sh.replace("/tmp/luci-runner", str(pr_root))
+        sc_path = pr_base / "prerm.sh"
+        sc_path.write_text(sc_script, encoding="utf-8")
+        sc_path.chmod(0o755)
+
+        if sc == "ro_dir":
+            os.chmod(pr_root, 0o555)
+            # In ro_dir, .reserve.lock mkdir itself fails if pr_root is 0555; test both lock-fail and write-fail:
+            # Create .reserve.lock parent? Actually ro_dir tests lock acquisition failure; to test write-fail specifically,
+            # prerm checks _pr_locked != 1. Both must preserve pr_root!
+        try:
+            r_sc = run(
+                ["sh", str(sc_path)],
+                env={**os.environ, "PATH": f"{bin_wrap}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+                check=False,
+            )
+        finally:
+            if sc == "ro_dir":
+                os.chmod(pr_root, 0o755)
+
+        assert r_sc.returncode == 0, f"prerm failed on {sc}: rc={r_sc.returncode}, stderr={r_sc.stderr}"
+        assert (pr_root / "tasks" / "aaaa1111bbbb2222" / "meta.json").exists(), f"tasks deleted on {sc}!"
+        assert (pr_root / "uploads" / "1111222233334444" / "keep.txt").exists(), f"uploads deleted on {sc}!"
+        assert (pr_root / "work" / "aaaa1111bbbb2222" / "keep.txt").exists(), f"work deleted on {sc}!"
+        assert not (pr_root / ".reserve.lock").exists(), f".reserve.lock not released on {sc}!"
+        if sc != "tmp_symlink":
+            assert not (pr_root / ".uninstalling.tmp").exists(), f".uninstalling.tmp left behind on {sc}!"
+        if sc in ("readback_fail", "perm_fail"):
+            assert (pr_root / ".uninstalling").exists() and not (pr_root / ".uninstalling").is_symlink(), f".uninstalling was wrongly deleted on {sc}!"
+        if sc == "uninstalling_symlink":
+            assert (pr_root / ".uninstalling").is_symlink(), ".uninstalling symlink was overwritten!"
+print("   OK: all 7 Makefile prerm .uninstalling barrier failure scenarios passed")
+
 print("ALL TESTS PASSED")
