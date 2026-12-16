@@ -1233,7 +1233,7 @@ assert "download_progress: dp" in rpcd_txt
 cgi_txt = (BASE / "root/www/cgi-bin/luci-runner-upload").read_text(encoding="utf-8")
 assert "return -1;" in cgi_txt and ".uninstalling" in cgi_txt
 wf_txt = (BASE / ".github/workflows/build.yml").read_text(encoding="utf-8")
-assert "actions/checkout@v5" in wf_txt and "actions/upload-artifact@v5" in wf_txt
+assert "actions/checkout@v5" in wf_txt and "actions/upload-artifact@v7" in wf_txt
 rm_txt = (BASE / "README.md").read_text(encoding="utf-8")
 assert "luci-app-runner_1.0.0-1_all.ipk" in rm_txt and "abuild-sign" not in rm_txt
 css_txt = (BASE / "htdocs/luci-static/resources/runner/runner.css").read_text(encoding="utf-8")
