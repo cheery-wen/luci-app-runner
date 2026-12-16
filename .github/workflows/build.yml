@@ -103,23 +103,51 @@ jobs:
         run: |
           cd sdk
           export LC_ALL=C
+          echo "PATH=$PATH"
+          command -v install
+          type -a install
+          install --version
+          TMP_INST_DIR=$(mktemp -d)
+          printf 'test\n' > "${TMP_INST_DIR}/src"
+          install -m 0755 "${TMP_INST_DIR}/src" "${TMP_INST_DIR}/dst"
+          ls -l "${TMP_INST_DIR}/dst"
+          rm -rf "${TMP_INST_DIR}"
           if [ -d staging_dir/host/bin ]; then
+            ls -la staging_dir/host/bin/install* 2>/dev/null || true
+            if [ -L staging_dir/host/bin/install ] || [ -e staging_dir/host/bin/install ]; then
+              readlink -f staging_dir/host/bin/install || true
+            fi
             find staging_dir/host/bin -maxdepth 1 -xtype l -delete
           fi
+          grep -n -C 5 "install" include/prereq-build.mk include/prereq.mk 2>/dev/null || true
           make defconfig
           make package/luci-app-runner/compile V=s
 
       - name: Mandatory Ucode syntax check via SDK host ucode
         run: |
-          UCODE_BIN=$(find sdk/staging_dir -name 'ucode' -type f -executable 2>/dev/null | head -n1 || true)
+          UCODE_BIN=""
+          for d in sdk/staging_dir/host sdk/staging_dir/hostpkg; do
+            if [ -x "$d/bin/ucode" ]; then
+              UCODE_BIN="$d/bin/ucode"
+              break
+            fi
+          done
           if [ -z "$UCODE_BIN" ]; then
-            make -C sdk package/ucode/host/compile V=s || true
-            UCODE_BIN=$(find sdk/staging_dir -name 'ucode' -type f -executable 2>/dev/null | head -n1 || true)
+            make -C sdk package/ucode/host/compile V=s
+            for d in sdk/staging_dir/host sdk/staging_dir/hostpkg; do
+              if [ -x "$d/bin/ucode" ]; then
+                UCODE_BIN="$d/bin/ucode"
+                break
+              fi
+            done
           fi
-          if [ -z "$UCODE_BIN" ]; then
+          if [ -z "$UCODE_BIN" ] || [ ! -x "$UCODE_BIN" ]; then
             echo "ERROR: SDK host ucode binary not found; cannot skip ucode syntax check!"
             exit 1
           fi
+          echo "Using host ucode: $UCODE_BIN"
+          file "$UCODE_BIN" || true
+          "$UCODE_BIN" -h >/dev/null
           "$UCODE_BIN" -c root/usr/libexec/rpcd/luci.runner
           "$UCODE_BIN" -c root/www/cgi-bin/luci-runner-upload
 
