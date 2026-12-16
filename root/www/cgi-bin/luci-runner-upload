@@ -268,7 +268,7 @@ for (let attempt = 0; attempt < 60; attempt++) {
 			}
 		}
 	}
-	system(['/bin/sleep', '0.05']);
+	sleep(50);
 }
 if (!lock_acquired)
 	send_json('409 Conflict', { ok: false, error: '检测到并发上传请求，请稍后重试。' });
