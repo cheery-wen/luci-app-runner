@@ -151,12 +151,20 @@
 	height: 320px;
 	overflow-y: auto;
 	white-space: pre-wrap;
-	word-break: break-all;
+	word-break: normal;
+	overflow-wrap: anywhere;
 }
 
 .runner-table-scroll {
 	width: 100%;
 	overflow-x: auto;
+	-webkit-overflow-scrolling: touch;
+}
+
+.runner-table-scroll .table {
+	min-width: 640px;
+	width: 100%;
+	table-layout: auto;
 }
 
 .runner-actions {
@@ -185,7 +193,19 @@
 	}
 }
 
-.runner-table-scroll td,
+.runner-table-scroll .th,
+.runner-table-scroll .td {
+	white-space: nowrap;
+	word-break: normal;
+	overflow-wrap: normal;
+}
+
+.runner-table-scroll .td:first-child {
+	white-space: normal;
+	min-width: 180px;
+	word-break: break-word;
+}
+
 .runner-dropzone {
 	word-break: break-word;
 	overflow-wrap: anywhere;
