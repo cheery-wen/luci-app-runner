@@ -229,7 +229,7 @@ resolve_host_ips() {
 parse_url_parts() {
 	url="$1"
 	case "$url" in
-		*[\;\[:space:]]*) return 1 ;;
+		*';'*|*[[:space:]]*) return 1 ;;
 	esac
 	case "$url" in
 		http://*)  PARSED_PORT="80"; no_scheme=${url#http://} ;;
