@@ -254,6 +254,31 @@ jobs:
               ls -l staging_dir/host/bin/install
               exit 1
             fi
+
+            CC_MAJOR="$(cc -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
+            if [ "${CC_MAJOR:-0}" -ge 15 ]; then
+              echo "Detected GCC ${CC_MAJOR}; configuring -std=gnu17 wrappers for legacy host tools (lemon.c)..."
+              HOST_CC_DIR="/tmp/host-cc-bin"
+              mkdir -p "$HOST_CC_DIR"
+              for _tool in cc gcc; do
+                REAL_TOOL="$(command -v "$_tool" || true)"
+                if [ -n "$REAL_TOOL" ]; then
+                  cat > "$HOST_CC_DIR/$_tool" <<CCEOF
+#!/bin/sh
+for _arg in "\$@"; do
+  case "\$_arg" in
+    -std=*|c++|*.cpp|*.cc|*.cxx|-dumpversion|-dumpmachine|--version|-v|-print-*)
+      exec "$REAL_TOOL" "\$@"
+      ;;
+  esac
+done
+exec "$REAL_TOOL" -std=gnu17 "\$@"
+CCEOF
+                  chmod 0755 "$HOST_CC_DIR/$_tool"
+                fi
+              done
+              export PATH="$HOST_CC_DIR:$PATH"
+            fi
           fi
 
           echo "Running SDK defconfig..."
@@ -267,6 +292,10 @@ jobs:
       - name: Mandatory Ucode syntax check via SDK host ucode
         run: |
           set -eu
+
+          if [ -d /tmp/host-cc-bin ]; then
+            export PATH="/tmp/host-cc-bin:$PATH"
+          fi
 
           UCODE_BIN=""
 
@@ -301,8 +330,8 @@ jobs:
 
           "$UCODE_BIN" -h >/dev/null
 
-          if ! find sdk/staging_dir -path '*/lib/ucode/ubus.so' 2>/dev/null | grep -q .; then
-            echo "SDK target ucode-mod-ubus not found; compiling package/ucode..."
+          if ! find sdk/staging_dir sdk/build_dir -name 'ubus.so' 2>/dev/null | grep -q .; then
+            echo "SDK ucode ubus.so not found; compiling package/ucode..."
             make -C sdk package/ucode/compile V=s
           fi
 
@@ -316,6 +345,15 @@ jobs:
               set -- "$@" -L "$mdir"
             fi
           done
+
+          UBUS_SO="$(find sdk/staging_dir sdk/build_dir -name 'ubus.so' 2>/dev/null | head -n 1 || true)"
+          if [ -z "$UBUS_SO" ]; then
+            echo "ERROR: ubus.so not found in SDK staging_dir or build_dir."
+            exit 1
+          fi
+          UBUS_DIR="$(dirname "$UBUS_SO")"
+          echo "Found ubus.so at: $UBUS_SO"
+          set -- "$@" -L "$UBUS_DIR"
 
           if [ "$#" -eq 0 ]; then
             echo "ERROR: No SDK ucode module directories found."
