@@ -8,6 +8,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     name: Strict Lint, Syntax & Automated Unit Tests
@@ -19,6 +22,7 @@ jobs:
 
       - name: Install lint & test tools
         run: |
+          set -eu
           sudo apt-get update
           sudo apt-get install -y jq shellcheck nodejs python3
 
@@ -169,37 +173,40 @@ jobs:
 
           if install --version 2>&1 | grep -qi 'uutils'; then
             echo "Detected uutils coreutils; configuring GNU coreutils in PATH..."
+
             if apt-cache show gnu-coreutils >/dev/null 2>&1; then
               sudo apt-get install -y gnu-coreutils
             fi
+
             GNU_BIN_DIR="/usr/local/gnu-bin"
             sudo mkdir -p "$GNU_BIN_DIR"
+
             if dpkg -s gnu-coreutils >/dev/null 2>&1; then
-              for p in $(dpkg -L gnu-coreutils | grep -E '^/usr/bin/gnu'); do
+              while IFS= read -r p; do
                 if [ -x "$p" ]; then
                   name="$(basename "$p")"
                   sudo ln -sf "$p" "$GNU_BIN_DIR/${name#gnu}"
                 fi
-              done
+              done <<EOF
+          $(dpkg -L gnu-coreutils | grep -E '^/usr/bin/gnu')
+          EOF
             fi
+
             if [ ! -x "$GNU_BIN_DIR/install" ] && command -v gnuinstall >/dev/null 2>&1; then
               sudo ln -sf "$(command -v gnuinstall)" "$GNU_BIN_DIR/install"
             fi
+
             echo "$GNU_BIN_DIR" >> "$GITHUB_PATH"
             export PATH="$GNU_BIN_DIR:$PATH"
           else
-            echo "Reinstalling Ubuntu GNU coreutils..."
-            sudo apt-get install --reinstall -y coreutils
+            echo "GNU coreutils already detected."
           fi
 
           hash -r
 
-          echo "PATH=$PATH"
-
           INSTALL_BIN="$(command -v install)"
 
           echo "install executable: ${INSTALL_BIN}"
-
           type -a install
 
           INSTALL_VERSION="$("${INSTALL_BIN}" --version)"
@@ -212,7 +219,6 @@ jobs:
           fi
 
           TMP_INST_DIR="$(mktemp -d)"
-
           trap 'rm -rf "$TMP_INST_DIR"' EXIT
 
           printf 'test\n' > "${TMP_INST_DIR}/src"
@@ -236,6 +242,48 @@ jobs:
 
           echo "Only the SDK host install entry was cleared."
 
+      - name: Configure compatible host C compiler for legacy Lemon
+        if: matrix.format == 'ipk'
+        run: |
+          set -eu
+
+          HOST_CC_DIR="${RUNNER_TEMP}/host-cc-bin"
+          mkdir -p "$HOST_CC_DIR"
+
+          for tool in cc gcc; do
+            REAL_TOOL="$(command -v "$tool" || true)"
+
+            if [ -z "$REAL_TOOL" ]; then
+              continue
+            fi
+
+            cat > "$HOST_CC_DIR/$tool" <<EOF
+          #!/bin/sh
+          case "\$*" in
+            *-dumpversion*|*-dumpmachine*|*--version*|*-print-*|* -v*)
+              exec "$REAL_TOOL" "\$@"
+              ;;
+          esac
+          exec "$REAL_TOOL" "\$@" -std=gnu17
+          EOF
+
+            chmod 0755 "$HOST_CC_DIR/$tool"
+          done
+
+          if [ ! -x "$HOST_CC_DIR/cc" ] || [ ! -x "$HOST_CC_DIR/gcc" ]; then
+            echo "ERROR: Host compiler wrappers were not created."
+            exit 1
+          fi
+
+          echo "HOST_CC_DIR=$HOST_CC_DIR" >> "$GITHUB_ENV"
+          echo "$HOST_CC_DIR" >> "$GITHUB_PATH"
+
+          echo "Host compiler compatibility wrappers:"
+          ls -l "$HOST_CC_DIR"
+
+          "$HOST_CC_DIR/cc" --version
+          "$HOST_CC_DIR/gcc" --version
+
       - name: Compile luci-app-runner (${{ matrix.format }})
         run: |
           set -eu
@@ -245,40 +293,27 @@ jobs:
           export LC_ALL=C
 
           if [ "${{ matrix.format }}" = "ipk" ]; then
+            export PATH="${HOST_CC_DIR}:$PATH"
+
             echo "Verifying GNU install before SDK prerequisite checks..."
 
             install --version | grep -q 'GNU coreutils'
 
-            if [ -L staging_dir/host/bin/install ] || [ -e staging_dir/host/bin/install ]; then
+            HOST_INSTALL="staging_dir/host/bin/install"
+
+            if [ -L "$HOST_INSTALL" ] || [ -e "$HOST_INSTALL" ]; then
               echo "ERROR: Unexpected stale SDK host install entry."
-              ls -l staging_dir/host/bin/install
+              ls -l "$HOST_INSTALL"
               exit 1
             fi
 
-            CC_MAJOR="$(cc -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
-            if [ "${CC_MAJOR:-0}" -ge 15 ]; then
-              echo "Detected GCC ${CC_MAJOR}; configuring -std=gnu17 wrappers for legacy host tools (lemon.c)..."
-              HOST_CC_DIR="/tmp/host-cc-bin"
-              mkdir -p "$HOST_CC_DIR"
-              for _tool in cc gcc; do
-                REAL_TOOL="$(command -v "$_tool" || true)"
-                if [ -n "$REAL_TOOL" ]; then
-                  cat > "$HOST_CC_DIR/$_tool" <<CCEOF
-#!/bin/sh
-for _arg in "\$@"; do
-  case "\$_arg" in
-    -std=*|c++|*.cpp|*.cc|*.cxx|-dumpversion|-dumpmachine|--version|-v|-print-*)
-      exec "$REAL_TOOL" "\$@"
-      ;;
-  esac
-done
-exec "$REAL_TOOL" -std=gnu17 "\$@"
-CCEOF
-                  chmod 0755 "$HOST_CC_DIR/$_tool"
-                fi
-              done
-              export PATH="$HOST_CC_DIR:$PATH"
-            fi
+            echo "Host compiler:"
+            command -v cc
+            command -v gcc
+
+            echo "GNU C17 compatibility:"
+            printf 'int main(void) { return 0; }\n' |
+              cc -x c -fsyntax-only -std=gnu17 -
           fi
 
           echo "Running SDK defconfig..."
@@ -287,15 +322,18 @@ CCEOF
 
           echo "Building luci-app-runner..."
 
-          make package/luci-app-runner/compile V=s
+          if [ "${{ matrix.format }}" = "ipk" ]; then
+            make package/luci-app-runner/compile \
+              HOSTCC="${HOST_CC_DIR}/gcc" \
+              HOSTCFLAGS="-O2 -std=gnu17" \
+              V=s
+          else
+            make package/luci-app-runner/compile V=s
+          fi
 
       - name: Mandatory Ucode syntax check via SDK host ucode
         run: |
           set -eu
-
-          if [ -d /tmp/host-cc-bin ]; then
-            export PATH="/tmp/host-cc-bin:$PATH"
-          fi
 
           UCODE_BIN=""
 
@@ -327,50 +365,78 @@ CCEOF
           echo "Using host ucode: $UCODE_BIN"
 
           file "$UCODE_BIN"
-
           "$UCODE_BIN" -h >/dev/null
 
-          if ! find sdk/staging_dir sdk/build_dir -name 'ubus.so' 2>/dev/null | grep -q .; then
-            echo "SDK ucode ubus.so not found; compiling package/ucode..."
+          echo "Ensuring SDK target ucode-mod-ubus is built..."
+
+          if ! find sdk/staging_dir sdk/build_dir \
+            -type f \
+            -path '*/usr/lib/ucode/ubus.so' \
+            -print -quit 2>/dev/null | grep -q .; then
+
             make -C sdk package/ucode/compile V=s
           fi
 
+          UBUS_MODULES_FILE="${RUNNER_TEMP}/ubus-module-dirs.txt"
+          : > "$UBUS_MODULES_FILE"
+
+          find sdk/staging_dir sdk/build_dir \
+            -type f \
+            -path '*/usr/lib/ucode/ubus.so' \
+            -print 2>/dev/null |
+          while IFS= read -r module; do
+            dirname "$module"
+          done |
+          sort -u > "$UBUS_MODULES_FILE"
+
+          if [ ! -s "$UBUS_MODULES_FILE" ]; then
+            echo "ERROR: SDK ucode-mod-ubus module was not found."
+            exit 1
+          fi
+
           set --
+
           for mdir in \
             sdk/staging_dir/host/lib/ucode \
             sdk/staging_dir/hostpkg/lib/ucode \
             sdk/staging_dir/target-*/usr/lib/ucode \
             sdk/staging_dir/target-*/root-*/usr/lib/ucode; do
+
             if [ -d "$mdir" ]; then
               set -- "$@" -L "$mdir"
             fi
           done
 
-          UBUS_SO="$(find sdk/staging_dir sdk/build_dir -name 'ubus.so' 2>/dev/null | head -n 1 || true)"
-          if [ -z "$UBUS_SO" ]; then
-            echo "ERROR: ubus.so not found in SDK staging_dir or build_dir."
-            exit 1
-          fi
-          UBUS_DIR="$(dirname "$UBUS_SO")"
-          echo "Found ubus.so at: $UBUS_SO"
-          set -- "$@" -L "$UBUS_DIR"
+          while IFS= read -r mdir; do
+            [ -n "$mdir" ] || continue
+
+            if [ ! -f "$mdir/ubus.so" ]; then
+              echo "ERROR: Invalid ubus module directory: $mdir"
+              exit 1
+            fi
+
+            set -- "$@" -L "$mdir"
+          done < "$UBUS_MODULES_FILE"
 
           if [ "$#" -eq 0 ]; then
             echo "ERROR: No SDK ucode module directories found."
             exit 1
           fi
 
-          echo "Ucode module search args: $*"
+          echo "Ucode module search arguments:"
+          printf '%s\n' "$@"
 
           echo "Checking rpcd Ucode syntax..."
 
-          "$UCODE_BIN" "$@" -c root/usr/libexec/rpcd/luci.runner
+          "$UCODE_BIN" "$@" -c \
+            root/usr/libexec/rpcd/luci.runner
 
           echo "Checking upload CGI Ucode syntax..."
 
-          "$UCODE_BIN" "$@" -c root/www/cgi-bin/luci-runner-upload
+          "$UCODE_BIN" "$@" -c \
+            root/www/cgi-bin/luci-runner-upload
 
-          echo "All Ucode syntax checks passed."
+          echo "All mandatory Ucode syntax checks passed."
 
       - name: Collect and verify built packages
         run: |
@@ -387,16 +453,40 @@ CCEOF
 
           echo "Checking build artifacts..."
 
-          ls -lh "$DIST_DIR"
+          PACKAGE_COUNT="$(find "$DIST_DIR" -maxdepth 1 -type f \
+            -name "luci-app-runner*.${{ matrix.format }}" | wc -l)"
 
-          if [ -z "$(ls -A "$DIST_DIR")" ]; then
-            echo "ERROR: No ${{ matrix.format }} artifact produced."
+          if [ "$PACKAGE_COUNT" -lt 1 ]; then
+            echo "ERROR: No luci-app-runner ${{ matrix.format }} package was produced."
             exit 1
           fi
+
+          find "$DIST_DIR" -maxdepth 1 -type f -print
+
+          for package in "$DIST_DIR"/luci-app-runner*.${{ matrix.format }}; do
+            [ -f "$package" ] || continue
+
+            echo "Verifying package: $package"
+            file "$package"
+
+            case "${{ matrix.format }}" in
+              apk)
+                tar -tf "$package" >/dev/null
+                ;;
+              ipk)
+                ar t "$package" >/dev/null
+                ;;
+            esac
+
+            test -s "$package"
+          done
+
+          echo "Verified $PACKAGE_COUNT package(s)."
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v5
         with:
           name: luci-app-runner-${{ matrix.format }}-${{ matrix.openwrt_version }}
-          path: dist/${{ matrix.format }}/*
+          path: dist/${{ matrix.format }}/luci-app-runner*.${{ matrix.format }}
           if-no-files-found: error
+          compression-level: 0
