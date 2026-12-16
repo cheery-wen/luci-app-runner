@@ -167,9 +167,30 @@ jobs:
         run: |
           set -eu
 
-          echo "Reinstalling Ubuntu GNU coreutils..."
-
-          sudo apt-get install --reinstall -y coreutils
+          if install --version 2>&1 | grep -qi 'uutils'; then
+            echo "Detected uutils coreutils; configuring GNU coreutils in PATH..."
+            if apt-cache show gnu-coreutils >/dev/null 2>&1; then
+              sudo apt-get install -y gnu-coreutils
+            fi
+            GNU_BIN_DIR="/usr/local/gnu-bin"
+            sudo mkdir -p "$GNU_BIN_DIR"
+            if dpkg -s gnu-coreutils >/dev/null 2>&1; then
+              for p in $(dpkg -L gnu-coreutils | grep -E '^/usr/bin/gnu'); do
+                if [ -x "$p" ]; then
+                  name="$(basename "$p")"
+                  sudo ln -sf "$p" "$GNU_BIN_DIR/${name#gnu}"
+                fi
+              done
+            fi
+            if [ ! -x "$GNU_BIN_DIR/install" ] && command -v gnuinstall >/dev/null 2>&1; then
+              sudo ln -sf "$(command -v gnuinstall)" "$GNU_BIN_DIR/install"
+            fi
+            echo "$GNU_BIN_DIR" >> "$GITHUB_PATH"
+            export PATH="$GNU_BIN_DIR:$PATH"
+          else
+            echo "Reinstalling Ubuntu GNU coreutils..."
+            sudo apt-get install --reinstall -y coreutils
+          fi
 
           hash -r
 
@@ -280,13 +301,36 @@ jobs:
 
           "$UCODE_BIN" -h >/dev/null
 
+          if ! find sdk/staging_dir -path '*/lib/ucode/ubus.so' 2>/dev/null | grep -q .; then
+            echo "SDK target ucode-mod-ubus not found; compiling package/ucode..."
+            make -C sdk package/ucode/compile V=s
+          fi
+
+          set --
+          for mdir in \
+            sdk/staging_dir/host/lib/ucode \
+            sdk/staging_dir/hostpkg/lib/ucode \
+            sdk/staging_dir/target-*/usr/lib/ucode \
+            sdk/staging_dir/target-*/root-*/usr/lib/ucode; do
+            if [ -d "$mdir" ]; then
+              set -- "$@" -L "$mdir"
+            fi
+          done
+
+          if [ "$#" -eq 0 ]; then
+            echo "ERROR: No SDK ucode module directories found."
+            exit 1
+          fi
+
+          echo "Ucode module search args: $*"
+
           echo "Checking rpcd Ucode syntax..."
 
-          "$UCODE_BIN" -c root/usr/libexec/rpcd/luci.runner
+          "$UCODE_BIN" "$@" -c root/usr/libexec/rpcd/luci.runner
 
           echo "Checking upload CGI Ucode syntax..."
 
-          "$UCODE_BIN" -c root/www/cgi-bin/luci-runner-upload
+          "$UCODE_BIN" "$@" -c root/www/cgi-bin/luci-runner-upload
 
           echo "All Ucode syntax checks passed."
 
