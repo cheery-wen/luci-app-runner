@@ -1199,7 +1199,7 @@ const METHODS = {
 		let url = trim(args.url || '');
 		if (!match(url, /^https?:\/\/.+/))
 			fail('仅支持 http:// 或 https:// 下载地址。');
-		if (match(url, /[\s\x00-\x1f\\;]/))
+		if (index(url, '\x00') >= 0 || match(url, /[\s\x01-\x1f\\;]/))
 			fail('URL 包含非法空白、控制字符、反斜杠或分号。');
 
 		let raw_name = split(split(url, '?')[0], '#')[0];
@@ -1264,7 +1264,6 @@ const METHODS = {
 			action: 'download_url',
 			status: 'starting',
 			cancel_requested: false,
-			allow_untrusted: allow_untrusted,
 			target_name: info.name,
 			target_file: '',
 			upload_id: upload_id,
@@ -1429,6 +1428,7 @@ const METHODS = {
 			action: action,
 			status: 'starting',
 			cancel_requested: false,
+			allow_untrusted: allow_untrusted,
 			target_name: umeta.filename,
 			target_file: umeta.file_path,
 			upload_id: uid,
