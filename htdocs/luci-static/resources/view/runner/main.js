@@ -598,9 +598,11 @@ return view.extend({
 					'&chunk_index=' + idx +
 					'&token=' + encodeURIComponent(token);
 
-				var sid = (typeof rpc.getSessionID === 'function' ? rpc.getSessionID() : '') || (L.env && L.env.sessionid) || '';
+				var rawSid = (typeof rpc.getSessionID === 'function' ? rpc.getSessionID() : '');
+				var envSid = (typeof L !== 'undefined' && L.env && L.env.sessionid) ? L.env.sessionid : '';
+				var sid = (/^[a-f0-9]{32}$/.test(rawSid) && !/^0{32}$/.test(rawSid)) ? rawSid : envSid;
 				var headers = {};
-				if (/^[a-f0-9]{32}$/.test(sid))
+				if (/^[a-f0-9]{32}$/.test(sid) && !/^0{32}$/.test(sid))
 					headers['X-Ubus-Session'] = sid;
 
 				return fetch(url, {
