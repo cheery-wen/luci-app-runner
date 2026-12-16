@@ -601,7 +601,12 @@ with tempfile.TemporaryDirectory() as tmp13:
     print("   OK: .delmeta owner protocol & anomalies diagnostic array passed")
 
 print("22. Testing URL semicolon/no-path rejection & CGI duplicate parameter checks...")
-assert run(["sh", str(url_fetch), "--check-url", "https://example.com/a.sh;jsessionid=1"], check=False).returncode != 0
+r_semi1 = run(["sh", str(url_fetch), "--check-url", "https://example.com/a.sh;jsessionid=1"], check=False)
+assert r_semi1.returncode != 0 and "格式无效" in r_semi1.stderr, f"Semicolon URL not rejected by parse_url_parts: {r_semi1}"
+r_semi2 = run(["sh", str(url_fetch), "--check-url", "https://93.184.216.34/a.sh;jsessionid=1"], check=False)
+assert r_semi2.returncode != 0 and "格式无效" in r_semi2.stderr, f"IP semicolon URL not rejected by parse_url_parts: {r_semi2}"
+r_space = run(["sh", str(url_fetch), "--check-url", "https://93.184.216.34/a b.sh"], check=False)
+assert r_space.returncode != 0 and "格式无效" in r_space.stderr, f"Space URL not rejected by parse_url_parts: {r_space}"
 assert "URL 必须包含有效的文件路径" in rpcd_text
 assert "reject duplicate query parameters" in cgi_t
 print("   OK: URL path/semicolon & CGI duplicate param checks passed")
