@@ -503,10 +503,6 @@ cleanup_raw_url() {
 	fi
 }
 
-on_exit() {
-	cleanup_raw_url
-}
-
 on_term() {
 	_ot_rc="${1:-143}"
 	TERMINATED=1
@@ -519,7 +515,7 @@ on_term() {
 	cleanup_raw_url
 	exit "$_ot_rc"
 }
-trap on_exit EXIT
+trap cleanup_raw_url EXIT
 trap 'on_term 143' TERM
 trap 'on_term 130' INT
 
@@ -832,8 +828,7 @@ FINAL_RC=$?
 END_TS=$(date +%s)
 
 if [ "$TERMINATED" -eq 1 ]; then
-	write_meta_locked "terminated" 143 "$START_TS" "$END_TS" "任务已被用户终止" 1 || true
-	exit 143
+	on_term 143
 fi
 
 if [ "$FINAL_RC" -eq 0 ]; then
