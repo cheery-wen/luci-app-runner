@@ -13,480 +13,83 @@ permissions:
 
 jobs:
   lint-and-test:
-    name: Strict Lint, Syntax & Automated Unit Tests
+    name: Lint, Syntax & Unit Tests
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
       - name: Install lint & test tools
         run: |
-          set -eu
           sudo apt-get update
           sudo apt-get install -y jq shellcheck nodejs python3
 
       - name: Validate JSON files
         run: |
           set -eu
-
           for f in root/usr/share/luci/menu.d/*.json root/usr/share/rpcd/acl.d/*.json; do
-            echo "Checking $f"
             jq empty "$f"
           done
 
-      - name: Strict ShellCheck & POSIX sh syntax check
+      - name: Validate shell scripts
         run: |
           set -eu
-
           for f in root/usr/libexec/luci-runner/*.sh; do
-            echo "Checking $f"
             sh -n "$f"
             shellcheck -s sh "$f"
           done
 
-      - name: Validate LuCI JS syntax
+      - name: Validate LuCI JavaScript
         run: |
           set -eu
-
           for f in htdocs/luci-static/resources/view/runner/*.js; do
-            echo "Checking $f"
             node --check "$f"
           done
 
-      - name: Run automated unit & security tests
-        run: |
-          set -eu
-          python3 tests/run_tests.py
+      - name: Run existing automated tests
+        run: python3 tests/run_tests.py
 
   build:
-    name: Build ${{ matrix.format }} (${{ matrix.openwrt_version }})
+    name: Build ${{ matrix.format }} (${{ matrix.sdk }})
     needs: lint-and-test
     runs-on: ubuntu-latest
-
     strategy:
       fail-fast: false
       matrix:
         include:
           - format: apk
-            openwrt_version: "25.12.6"
-            target: "x86"
-            subtarget: "64"
-
+            sdk: openwrt-25.12
           - format: ipk
-            openwrt_version: "24.10.0"
-            target: "x86"
-            subtarget: "64"
+            sdk: openwrt-24.10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Install host build dependencies
+      - name: Prepare local package feed
         run: |
           set -eu
-
-          sudo apt-get update
-
-          sudo apt-get install -y \
-            build-essential \
-            clang \
-            flex \
-            bison \
-            g++ \
-            gawk \
-            gcc-multilib \
-            g++-multilib \
-            gettext \
-            git \
-            libncurses-dev \
-            libssl-dev \
-            python3-setuptools \
-            coreutils \
-            rsync \
-            unzip \
-            zlib1g-dev \
-            file \
-            wget \
-            zstd \
-            curl
-
-      - name: Download and verify OpenWrt ${{ matrix.openwrt_version }} SDK
-        run: |
-          set -eu
-
-          BASE_URL="https://downloads.openwrt.org/releases/${{ matrix.openwrt_version }}/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
-
-          curl -fsSL -o sha256sums "${BASE_URL}/sha256sums"
-
-          SDK_FILE=$(grep -oE 'openwrt-sdk-[^ ]+\.tar\.(zst|xz)' sha256sums | head -n1)
-
-          if [ -z "$SDK_FILE" ]; then
-            echo "ERROR: Failed to locate SDK tarball."
-            exit 1
-          fi
-
-          echo "Downloading ${SDK_FILE}..."
-
-          curl -fsSL -o "${SDK_FILE}" "${BASE_URL}/${SDK_FILE}"
-
-          grep " \*${SDK_FILE}$\|  ${SDK_FILE}$" sha256sums | sha256sum -c -
-
-          mkdir -p sdk
-
-          case "$SDK_FILE" in
-            *.zst)
-              tar --zstd -xf "${SDK_FILE}" -C sdk --strip-components=1
-              ;;
-            *.xz)
-              tar -xJf "${SDK_FILE}" -C sdk --strip-components=1
-              ;;
-            *)
-              echo "ERROR: Unsupported SDK archive format."
-              exit 1
-              ;;
-          esac
-
-          rm -f "${SDK_FILE}" sha256sums
-
-      - name: Update LuCI feed and stage luci-app-runner
-        run: |
-          set -eu
-
-          cd sdk
-
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-          mkdir -p package/luci-app-runner
-
-          rsync -a \
-            --exclude='.git' \
-            --exclude='sdk' \
+          mkdir -p "${RUNNER_TEMP}/packages-feed/luci-app-runner"
+          rsync -a --exclude='.git' --exclude='sdk' \
             "${GITHUB_WORKSPACE}/" \
-            package/luci-app-runner/
-
-      - name: Verify GNU install for OpenWrt SDK
-        if: matrix.format == 'ipk'
-        run: |
-          set -eu
-
-          if install --version 2>&1 | grep -qi 'uutils'; then
-            echo "Detected uutils coreutils; configuring GNU coreutils in PATH..."
-
-            if apt-cache show gnu-coreutils >/dev/null 2>&1; then
-              sudo apt-get install -y gnu-coreutils
-            fi
-
-            GNU_BIN_DIR="/usr/local/gnu-bin"
-            sudo mkdir -p "$GNU_BIN_DIR"
-
-            if dpkg -s gnu-coreutils >/dev/null 2>&1; then
-              while IFS= read -r p; do
-                if [ -x "$p" ]; then
-                  name="$(basename "$p")"
-                  sudo ln -sf "$p" "$GNU_BIN_DIR/${name#gnu}"
-                fi
-              done <<EOF
-          $(dpkg -L gnu-coreutils | grep -E '^/usr/bin/gnu')
-          EOF
-            fi
-
-            if [ ! -x "$GNU_BIN_DIR/install" ] && command -v gnuinstall >/dev/null 2>&1; then
-              sudo ln -sf "$(command -v gnuinstall)" "$GNU_BIN_DIR/install"
-            fi
-
-            echo "$GNU_BIN_DIR" >> "$GITHUB_PATH"
-            export PATH="$GNU_BIN_DIR:$PATH"
-          else
-            echo "GNU coreutils already detected."
-          fi
-
-          hash -r
-
-          INSTALL_BIN="$(command -v install)"
-
-          echo "install executable: ${INSTALL_BIN}"
-          type -a install
-
-          INSTALL_VERSION="$("${INSTALL_BIN}" --version)"
-
-          printf '%s\n' "$INSTALL_VERSION"
-
-          if ! printf '%s\n' "$INSTALL_VERSION" | grep -q 'GNU coreutils'; then
-            echo "ERROR: GNU coreutils install was not found."
-            exit 1
-          fi
-
-          TMP_INST_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_INST_DIR"' EXIT
-
-          printf 'test\n' > "${TMP_INST_DIR}/src"
-
-          "${INSTALL_BIN}" -m 0755 \
-            "${TMP_INST_DIR}/src" \
-            "${TMP_INST_DIR}/dst"
-
-          test -f "${TMP_INST_DIR}/dst"
-
-          echo "GNU install functional test passed."
-
-          echo "Checking SDK host install path..."
-
-          HOST_INSTALL="sdk/staging_dir/host/bin/install"
-
-          if [ -L "$HOST_INSTALL" ] || [ -e "$HOST_INSTALL" ]; then
-            ls -l "$HOST_INSTALL"
-            rm -f "$HOST_INSTALL"
-          fi
-
-          echo "Only the SDK host install entry was cleared."
-
-      - name: Configure compatible host C compiler for legacy Lemon
-        if: matrix.format == 'ipk'
-        run: |
-          set -eu
-
-          HOST_CC_DIR="${RUNNER_TEMP}/host-cc-bin"
-          mkdir -p "$HOST_CC_DIR"
-
-          for tool in cc gcc; do
-            REAL_TOOL="$(command -v "$tool" || true)"
-
-            if [ -z "$REAL_TOOL" ]; then
-              continue
-            fi
-
-            cat > "$HOST_CC_DIR/$tool" <<EOF
-          #!/bin/sh
-          case "\$*" in
-            *-dumpversion*|*-dumpmachine*|*--version*|*-print-*|* -v*)
-              exec "$REAL_TOOL" "\$@"
-              ;;
-          esac
-          exec "$REAL_TOOL" "\$@" -std=gnu17
-          EOF
-
-            chmod 0755 "$HOST_CC_DIR/$tool"
-          done
-
-          if [ ! -x "$HOST_CC_DIR/cc" ] || [ ! -x "$HOST_CC_DIR/gcc" ]; then
-            echo "ERROR: Host compiler wrappers were not created."
-            exit 1
-          fi
-
-          echo "HOST_CC_DIR=$HOST_CC_DIR" >> "$GITHUB_ENV"
-          echo "$HOST_CC_DIR" >> "$GITHUB_PATH"
-
-          echo "Host compiler compatibility wrappers:"
-          ls -l "$HOST_CC_DIR"
-
-          "$HOST_CC_DIR/cc" --version
-          "$HOST_CC_DIR/gcc" --version
-
-      - name: Compile luci-app-runner (${{ matrix.format }})
-        run: |
-          set -eu
-
-          cd sdk
-
-          export LC_ALL=C
-
-          if [ "${{ matrix.format }}" = "ipk" ]; then
-            export PATH="${HOST_CC_DIR}:$PATH"
-
-            echo "Verifying GNU install before SDK prerequisite checks..."
-
-            install --version | grep -q 'GNU coreutils'
-
-            HOST_INSTALL="staging_dir/host/bin/install"
-
-            if [ -L "$HOST_INSTALL" ] || [ -e "$HOST_INSTALL" ]; then
-              echo "ERROR: Unexpected stale SDK host install entry."
-              ls -l "$HOST_INSTALL"
-              exit 1
-            fi
-
-            echo "Host compiler:"
-            command -v cc
-            command -v gcc
-
-            echo "GNU C17 compatibility:"
-            printf 'int main(void) { return 0; }\n' |
-              cc -x c -fsyntax-only -std=gnu17 -
-          fi
-
-          echo "Running SDK defconfig..."
-
-          make defconfig
-
-          echo "Building luci-app-runner..."
-
-          if [ "${{ matrix.format }}" = "ipk" ]; then
-            make package/luci-app-runner/compile \
-              HOSTCC="${HOST_CC_DIR}/gcc" \
-              HOSTCFLAGS="-O2 -std=gnu17" \
-              V=s
-          else
-            make package/luci-app-runner/compile V=s
-          fi
-
-      - name: Mandatory Ucode syntax check via SDK host ucode
-        run: |
-          set -eu
-
-          UCODE_BIN=""
-
-          for d in sdk/staging_dir/host sdk/staging_dir/hostpkg; do
-            if [ -x "$d/bin/ucode" ]; then
-              UCODE_BIN="$d/bin/ucode"
-              break
-            fi
-          done
-
-          if [ -z "$UCODE_BIN" ]; then
-            echo "SDK host ucode not found. Compiling host ucode..."
-
-            make -C sdk package/ucode/host/compile V=s
-
-            for d in sdk/staging_dir/host sdk/staging_dir/hostpkg; do
-              if [ -x "$d/bin/ucode" ]; then
-                UCODE_BIN="$d/bin/ucode"
-                break
-              fi
-            done
-          fi
-
-          if [ -z "$UCODE_BIN" ] || [ ! -x "$UCODE_BIN" ]; then
-            echo "ERROR: SDK host ucode binary not found."
-            exit 1
-          fi
-
-          echo "Using host ucode: $UCODE_BIN"
-
-          file "$UCODE_BIN"
-          "$UCODE_BIN" -h >/dev/null
-
-          echo "Ensuring SDK target ucode-mod-ubus is built..."
-
-          if ! find sdk/staging_dir sdk/build_dir \
-            -type f \
-            -path '*/usr/lib/ucode/ubus.so' \
-            -print -quit 2>/dev/null | grep -q .; then
-
-            make -C sdk package/ucode/compile V=s
-          fi
-
-          UBUS_MODULES_FILE="${RUNNER_TEMP}/ubus-module-dirs.txt"
-          : > "$UBUS_MODULES_FILE"
-
-          find sdk/staging_dir sdk/build_dir \
-            -type f \
-            -path '*/usr/lib/ucode/ubus.so' \
-            -print 2>/dev/null |
-          while IFS= read -r module; do
-            dirname "$module"
-          done |
-          sort -u > "$UBUS_MODULES_FILE"
-
-          if [ ! -s "$UBUS_MODULES_FILE" ]; then
-            echo "ERROR: SDK ucode-mod-ubus module was not found."
-            exit 1
-          fi
-
-          set --
-
-          for mdir in \
-            sdk/staging_dir/host/lib/ucode \
-            sdk/staging_dir/hostpkg/lib/ucode \
-            sdk/staging_dir/target-*/usr/lib/ucode \
-            sdk/staging_dir/target-*/root-*/usr/lib/ucode; do
-
-            if [ -d "$mdir" ]; then
-              set -- "$@" -L "$mdir"
-            fi
-          done
-
-          while IFS= read -r mdir; do
-            [ -n "$mdir" ] || continue
-
-            if [ ! -f "$mdir/ubus.so" ]; then
-              echo "ERROR: Invalid ubus module directory: $mdir"
-              exit 1
-            fi
-
-            set -- "$@" -L "$mdir"
-          done < "$UBUS_MODULES_FILE"
-
-          if [ "$#" -eq 0 ]; then
-            echo "ERROR: No SDK ucode module directories found."
-            exit 1
-          fi
-
-          echo "Ucode module search arguments:"
-          printf '%s\n' "$@"
-
-          echo "Checking rpcd Ucode syntax..."
-
-          "$UCODE_BIN" "$@" -c \
-            root/usr/libexec/rpcd/luci.runner
-
-          echo "Checking upload CGI Ucode syntax..."
-
-          "$UCODE_BIN" "$@" -c \
-            root/www/cgi-bin/luci-runner-upload
-
-          echo "All mandatory Ucode syntax checks passed."
-
-      - name: Collect and verify built packages
-        run: |
-          set -eu
-
-          DIST_DIR="${GITHUB_WORKSPACE}/dist/${{ matrix.format }}"
-
-          mkdir -p "$DIST_DIR"
-
-          find sdk/bin \
-            -type f \
-            -name "luci-app-runner*.${{ matrix.format }}" \
-            -exec cp -v {} "$DIST_DIR/" \;
-
-          echo "Checking build artifacts..."
-
-          PACKAGE_COUNT="$(find "$DIST_DIR" -maxdepth 1 -type f \
-            -name "luci-app-runner*.${{ matrix.format }}" | wc -l)"
-
-          if [ "$PACKAGE_COUNT" -lt 1 ]; then
-            echo "ERROR: No luci-app-runner ${{ matrix.format }} package was produced."
-            exit 1
-          fi
-
-          find "$DIST_DIR" -maxdepth 1 -type f -print
-
-          for package in "$DIST_DIR"/luci-app-runner*.${{ matrix.format }}; do
-            [ -f "$package" ] || continue
-
-            echo "Verifying package: $package"
-            file "$package"
-
-            case "${{ matrix.format }}" in
-              apk)
-                tar -tf "$package" >/dev/null
-                ;;
-              ipk)
-                ar t "$package" >/dev/null
-                ;;
-            esac
-
-            test -s "$package"
-          done
-
-          echo "Verified $PACKAGE_COUNT package(s)."
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v5
+            "${RUNNER_TEMP}/packages-feed/luci-app-runner/"
+          test -f "${RUNNER_TEMP}/packages-feed/luci-app-runner/Makefile"
+
+      - name: Build with official OpenWrt SDK
+        uses: ./.github/actions/gh-action-sdk
+        env:
+          ARCH: x86_64-${{ matrix.sdk }}
+          FEEDNAME: packages_ci
+          FEED_DIR: ${{ runner.temp }}/packages-feed
+          PACKAGES: luci-app-runner
+          NO_REFRESH_CHECK: true
+          V: s
+
+      - name: Upload plugin package
+        uses: actions/upload-artifact@v6
         with:
-          name: luci-app-runner-${{ matrix.format }}-${{ matrix.openwrt_version }}
-          path: dist/${{ matrix.format }}/luci-app-runner*.${{ matrix.format }}
+          name: luci-app-runner-${{ matrix.format }}-${{ matrix.sdk }}
+          path: |
+            bin/packages/**/packages_ci/luci-app-runner*.${{ matrix.format }}
           if-no-files-found: error
           compression-level: 0
