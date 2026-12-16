@@ -429,13 +429,14 @@ release_install_lock() {
 is_dir_in_use_proc() {
 	_tw_dir="$1"
 	[ -n "$_tw_dir" ] || return 1
-	[ -d /proc ] && [ -r /proc/self/stat ] && [ -r /proc/self/fd ] || return 2
+	_tw_proc="${RUNNER_PROC_DIR:-/proc}"
+	[ -d "$_tw_proc" ] && [ -r "$_tw_proc/self/stat" ] && [ -r "$_tw_proc/self/fd" ] || return 2
 	_tw_can=$(readlink -f "$_tw_dir" 2>/dev/null || true)
 	[ -n "$_tw_can" ] || return 2
 	_tw_base="${_tw_can%/}"
 	_tw_raw="${_tw_dir%/}"
 	_tw_incomplete=0
-	for _tw_p in /proc/[0-9]*; do
+	for _tw_p in "$_tw_proc"/[0-9]*; do
 		[ -d "$_tw_p" ] || continue
 		_tw_k=0
 		if [ ! -s "$_tw_p/cmdline" ] && [ -r "$_tw_p/fd" ]; then

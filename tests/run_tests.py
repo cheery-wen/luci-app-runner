@@ -1413,7 +1413,7 @@ with tempfile.TemporaryDirectory() as rw_dir:
         }), encoding="utf-8")
         tw_proc = subprocess.Popen(
             ["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
-            env={**os.environ, "RUNNER_ROOT": str(rr), "PATH": f"{rr / 'bin_curl'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+            env={**os.environ, "RUNNER_ROOT": str(rr), "RUNNER_PROC_DIR": str(make_mock_proc(rr / f"_mp58_{exp_rc}")), "PATH": f"{rr / 'bin_curl'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
@@ -1429,12 +1429,67 @@ with tempfile.TemporaryDirectory() as rw_dir:
         assert not rawf.exists(), f".raw_url not cleaned on mid-download {sig_obj.name}!"
         assert not (tdir / ".meta.lock").exists(), f".meta.lock left behind on {sig_obj.name}!"
         log_txt = (tdir / "output.log").read_text(encoding="utf-8")
-        assert (not wdir.exists()) or ("工作目录仍被进程引用或状态未知，已保留交由后续清理" in log_txt), f"safe_remove_work_dir did not run or failed unexpectedly on {sig_obj.name}: {log_txt}"
+        assert not wdir.exists(), f"work_dir not cleaned on {sig_obj.name}!"
+        assert not (rr / "install.lock.d").exists(), f"install.lock.d left behind on {sig_obj.name}!"
         assert "收到终止信号，任务已取消" in log_txt, f"Missing termination log on {sig_obj.name}: {log_txt}"
         meta_after = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
         assert meta_after.get("url") == "https://93.184.216.34/pkg.apk?token=***", f"Unexpected url in meta.json: {meta_after}"
         assert meta_after.get("status") == "terminated", f"Unexpected status on {sig_obj.name}: {meta_after}"
         assert meta_after.get("exit_code") == exp_rc, f"Expected meta exit_code {exp_rc} on {sig_obj.name}, got {meta_after}"
+
+    # Test deterministic install_ipk SIGTERM handling (install lock & work_dir cleanup)
+    (rr / "bin_opkg").mkdir()
+    opkg_wrap = rr / "bin_opkg" / "opkg"
+    opkg_wrap.write_text(
+        "#!/bin/sh\n"
+        ": > \"$RUNNER_ROOT/.opkg_started\"\n"
+        "while [ ! -f \"$RUNNER_ROOT/.opkg_signal_sent\" ]; do sleep 0.02; done\n"
+        "exit 143\n",
+        encoding="utf-8",
+    )
+    opkg_wrap.chmod(0o755)
+    import hashlib
+    ipk_f = rr / "uploads" / "2222333344445555" / "demo.ipk"
+    ipk_f.parent.mkdir(parents=True, exist_ok=True)
+    ipk_bytes = b"!<arch>\ndebian-binary   0           0     0     644     4         `\n2.0\n"
+    ipk_f.write_bytes(ipk_bytes)
+    (ipk_f.parent / "meta.json").write_text(json.dumps({
+        "upload_id": "2222333344445555", "status": "ready", "filename": "demo.ipk", "ext": "ipk",
+        "file_path": str(ipk_f), "size": len(ipk_bytes),
+        "sha256": hashlib.sha256(ipk_bytes).hexdigest(), "created_ts": int(time.time())
+    }), encoding="utf-8")
+    tdir_ipk = rr / "tasks" / "bbbb1111cccc2222"
+    tdir_ipk.mkdir(parents=True, exist_ok=True)
+    wdir_ipk = rr / "work" / "bbbb1111cccc2222"
+    wdir_ipk.mkdir(parents=True, exist_ok=True)
+    (tdir_ipk / "meta.json").write_text(json.dumps({
+        "task_id": "bbbb1111cccc2222", "action": "install_ipk", "status": "starting",
+        "cancel_requested": False, "target_name": "demo.ipk", "target_file": str(ipk_f),
+        "upload_id": "2222333344445555", "created_ts": int(time.time())
+    }), encoding="utf-8")
+    ipk_proc = subprocess.Popen(
+        ["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "bbbb1111cccc2222"],
+        env={**os.environ, "RUNNER_ROOT": str(rr), "RUNNER_PROC_DIR": str(make_mock_proc(rr / "_mp58_ipk")), "PATH": f"{rr / 'bin_opkg'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    ipk_deadline = time.time() + 5.0
+    while not (rr / ".opkg_started").exists():
+        if ipk_proc.poll() is not None or time.time() > ipk_deadline:
+            raise AssertionError(f"task-worker.sh did not reach opkg wrapper; rc={ipk_proc.poll()}")
+        time.sleep(0.02)
+    os.killpg(ipk_proc.pid, signal.SIGTERM)
+    (rr / ".opkg_signal_sent").write_text("1", encoding="utf-8")
+    ipk_proc.wait(timeout=5)
+    assert ipk_proc.returncode == 143, f"Expected exit 143 on install_ipk SIGTERM, got {ipk_proc.returncode}"
+    assert not (tdir_ipk / ".meta.lock").exists(), ".meta.lock left behind on install_ipk SIGTERM!"
+    assert not (rr / "install.lock.d").exists(), "install.lock.d left behind on install_ipk SIGTERM!"
+    assert not wdir_ipk.exists(), "work_dir not cleaned on install_ipk SIGTERM!"
+    if (rr / "install.lock").exists():
+        fl_chk = run(["flock", "-n", str(rr / "install.lock"), "true"], check=False)
+        assert fl_chk.returncode == 0, "install.lock remained locked after install_ipk SIGTERM!"
+    ipk_meta = json.loads((tdir_ipk / "meta.json").read_text(encoding="utf-8"))
+    assert ipk_meta.get("status") == "terminated" and ipk_meta.get("exit_code") == 143, f"Unexpected ipk_meta: {ipk_meta}"
 print("   OK: task-worker.sh .raw_url cleanup passed")
 
 print("59. Verifying Makefile prerm wait count, luci.runner cancel diagnostics & cleanup.sh ShellCheck fixes...")

@@ -81,7 +81,8 @@ define Package/$(PKG_NAME)/prerm
 			   [ "$$(ls -ld /tmp/luci-runner/.uninstalling 2>/dev/null | awk '{print substr($$1,1,10)}')" = "-rw-------" ]; then
 				_pr_barrier_ok=1
 			else
-				rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null || true
+				[ ! -L /tmp/luci-runner/.uninstalling.tmp ] && rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null || true
+				[ ! -L /tmp/luci-runner/.uninstalling ] && rm -f /tmp/luci-runner/.uninstalling 2>/dev/null || true
 				unknown_state=1
 				echo "luci-app-runner: error: failed to establish .uninstalling barrier during prerm; aborting destructive uninstall cleanup and preserving /tmp/luci-runner" >&2
 			fi
