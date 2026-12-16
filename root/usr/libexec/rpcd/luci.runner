@@ -27,6 +27,13 @@ const MAX_SCRIPT_ARGS = 64;
 const MAX_ARG_LEN = 1024;
 const MAX_TOTAL_ARGS_LEN = 8192;
 
+const ACTION_EXT_MAP = {
+	install_apk: 'apk',
+	install_ipk: 'ipk',
+	run_sh: 'sh',
+	run_run: 'run'
+};
+
 function is_safe_real_dir(path) {
 	let st = fs.lstat(path);
 	return st && st.type == 'directory';
@@ -882,13 +889,6 @@ function execute_staged_delete(staged) {
 	return false;
 }
 
-const ACTION_EXT_MAP = {
-	install_apk: 'apk',
-	install_ipk: 'ipk',
-	run_sh: 'sh',
-	run_run: 'run'
-};
-
 const METHODS = {
 	get_system_info: function() {
 		let has_apk = fs.stat('/usr/bin/apk') != null || fs.stat('/sbin/apk') != null;
@@ -1199,8 +1199,11 @@ const METHODS = {
 		let url = trim(args.url || '');
 		if (!match(url, /^https?:\/\/.+/))
 			fail('仅支持 http:// 或 https:// 下载地址。');
-		if (index(url, '\x00') >= 0 || match(url, /[\s\x01-\x1f\\;]/))
-			fail('URL 包含非法空白、控制字符、反斜杠或分号。');
+		for (let i = 0; i < length(url); i++) {
+			let ch = ord(url, i);
+			if (ch <= 32 || ch == 127 || ch == 92 || ch == 59)
+				fail('URL 包含非法空白、控制字符、反斜杠或分号。');
+		}
 
 		let raw_name = split(split(url, '?')[0], '#')[0];
 		let no_scheme = replace(raw_name, /^https?:\/\//, '');
