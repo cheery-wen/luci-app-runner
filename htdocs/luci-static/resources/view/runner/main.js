@@ -569,6 +569,7 @@ return view.extend({
 
 			createdUploadId = res.upload_id;
 			var token = res.token;
+			var sessionFromRpc = (res.session_id && /^[a-f0-9]{32}$/.test(res.session_id) && !/^0{32}$/.test(res.session_id)) ? res.session_id : '';
 			var idx = 0;
 
 			function sendNextChunk() {
@@ -594,16 +595,19 @@ return view.extend({
 				if (statusTxt)
 					statusTxt.textContent = '正在上传分块 ' + (idx + 1) + '/' + totalChunks + ' (' + pct + '%)';
 
+				var rawSid = (typeof rpc.getSessionID === 'function' ? rpc.getSessionID() : '');
+				var envSid = (typeof L !== 'undefined' && L.env && L.env.sessionid) ? L.env.sessionid : '';
+				var sid = (/^[a-f0-9]{32}$/.test(rawSid) && !/^0{32}$/.test(rawSid)) ? rawSid :
+					((/^[a-f0-9]{32}$/.test(envSid) && !/^0{32}$/.test(envSid)) ? envSid : sessionFromRpc);
+
 				var url = '/cgi-bin/luci-runner-upload?upload_id=' + encodeURIComponent(createdUploadId) +
 					'&chunk_index=' + idx +
 					'&token=' + encodeURIComponent(token);
-
-				var rawSid = (typeof rpc.getSessionID === 'function' ? rpc.getSessionID() : '');
-				var envSid = (typeof L !== 'undefined' && L.env && L.env.sessionid) ? L.env.sessionid : '';
-				var sid = (/^[a-f0-9]{32}$/.test(rawSid) && !/^0{32}$/.test(rawSid)) ? rawSid : envSid;
 				var headers = {};
-				if (/^[a-f0-9]{32}$/.test(sid) && !/^0{32}$/.test(sid))
+				if (/^[a-f0-9]{32}$/.test(sid) && !/^0{32}$/.test(sid)) {
+					url += '&sessionid=' + encodeURIComponent(sid);
 					headers['X-Ubus-Session'] = sid;
+				}
 
 				return fetch(url, {
 					method: 'POST',
