@@ -55,14 +55,13 @@ is_owner_alive() {
 	owner_str="$1"
 	# Strictly require 3-field PID:proc_start:nonce; conservative (alive) on any malformed/missing owner
 	[ -n "$owner_str" ] || return 0
-	OLD_IFS="$IFS"
-	IFS=':'
-	set -- $owner_str
-	IFS="$OLD_IFS"
-	[ $# -eq 3 ] || return 0
-	opid="${1:-}"
-	ostart="${2:-}"
-	ononce="${3:-}"
+	opid="${owner_str%%:*}"
+	_ioa_rest="${owner_str#*:}"
+	[ "$_ioa_rest" != "$owner_str" ] || return 0
+	ostart="${_ioa_rest%%:*}"
+	ononce="${_ioa_rest#*:}"
+	[ "$ononce" != "$_ioa_rest" ] || return 0
+	case "$ononce" in *:*) return 0 ;; esac
 	case "$opid" in ''|*[!0-9]*) return 0 ;; esac
 	[ "$opid" -gt 1 ] 2>/dev/null || return 0
 	case "$ostart" in ''|0|*[!0-9]*) return 0 ;; esac
@@ -379,7 +378,7 @@ run_logged_cmd() {
 	export RUNNER_TRIM_SRC="$LOG_FILE"
 	export RUNNER_TRIM_DST="${LOG_FILE}.trim.${MY_PID}"
 	export RUNNER_TRIM_KEEP="$TRIM_KEEP_BYTES"
-	export RUNNER_UTF8_AWK='NR==1{while(length($0)>0){c=substr($0,1,1);if(c>="\200"&&c<="\277")$0=substr($0,2);else break}}{print}'
+	export RUNNER_UTF8_AWK="NR==1{while(length(\$0)>0){c=substr(\$0,1,1);if(c>=\"\\200\"&&c<=\"\\277\")\$0=substr(\$0,2);else break}}{print}"
 
 	(
 		"$@"
@@ -721,10 +720,10 @@ run_task_body() {
 			fi
 			mkdir -p "$WORK_DIR" && chmod 0700 "$WORK_DIR" && [ ! -L "$WORK_DIR" ] && mkdir -p "$WORK_DIR/.worker.lock" && printf '%s\n' "$MY_OWNER" > "$WORK_DIR/.worker.lock/owner" || return 1
 			RUN_COPY="$WORK_DIR/$(basename "$TARGET_FILE")"
-			cp "$TARGET_FILE" "$RUN_COPY" && chmod 0700 "$RUN_COPY" || {
+			if ! cp "$TARGET_FILE" "$RUN_COPY" || ! chmod 0700 "$RUN_COPY"; then
 				safe_remove_work_dir || true
 				return 1
-			}
+			fi
 
 			set --
 			if [ -f "$ARGS_FILE" ]; then
@@ -738,10 +737,10 @@ run_task_body() {
 
 			log_line "[Runner] 参数数量：$#，工作目录：$WORK_DIR" || true
 			if [ "$ACTION" = "run_sh" ]; then
-				run_logged_cmd /bin/sh -c 'cd "$1" && shift && exec /bin/sh "$@"' _ "$WORK_DIR" "$RUN_COPY" "$@"
+				run_logged_cmd /bin/sh -c "cd \"\$1\" && shift && exec /bin/sh \"\$@\"" _ "$WORK_DIR" "$RUN_COPY" "$@"
 				RC=$?
 			else
-				run_logged_cmd /bin/sh -c 'cd "$1" && shift && exec "$@"' _ "$WORK_DIR" "$RUN_COPY" "$@"
+				run_logged_cmd /bin/sh -c "cd \"\$1\" && shift && exec \"\$@\"" _ "$WORK_DIR" "$RUN_COPY" "$@"
 				RC=$?
 			fi
 
@@ -762,10 +761,10 @@ run_task_body() {
 				return 28
 			fi
 
-			is_safe_real_dir "$RUNNER_ROOT" && is_safe_real_dir "$RUNNER_ROOT/uploads" || {
+			if ! is_safe_real_dir "$RUNNER_ROOT" || ! is_safe_real_dir "$RUNNER_ROOT/uploads"; then
 				log_line "[Runner错误] 上传根目录异常或为符号链接。" || true
 				return 1
-			}
+			fi
 			DL_DIR="$RUNNER_ROOT/uploads/$UPLOAD_ID"
 			if [ -L "$DL_DIR" ]; then
 				log_line "[Runner错误] 下载目标目录异常为符号链接。" || true
@@ -789,7 +788,8 @@ run_task_body() {
 				EXT=$(printf '%s' "$TARGET_NAME" | awk -F. '{print tolower($NF)}')
 				NOW_TS=$(date +%s)
 				TMP_UMETA="$DL_DIR/meta.json.tmp.$$"
-				cat > "$TMP_UMETA" <<EOF
+				if ! {
+					cat > "$TMP_UMETA" <<EOF
 {
   "upload_id": "$(json_escape "$UPLOAD_ID")",
   "filename": "$(json_escape "$TARGET_NAME")",
@@ -804,7 +804,7 @@ run_task_body() {
   "created_ts": $NOW_TS
 }
 EOF
-				if [ $? -ne 0 ] || ! chmod 0600 "$TMP_UMETA" || ! mv "$TMP_UMETA" "$DL_DIR/meta.json" || [ ! -s "$DL_DIR/meta.json" ]; then
+				} || ! chmod 0600 "$TMP_UMETA" || ! mv "$TMP_UMETA" "$DL_DIR/meta.json" || [ ! -s "$DL_DIR/meta.json" ]; then
 					log_line "[Runner错误] 保存下载文件元数据失败。" || true
 					rm -rf "$DL_DIR"
 					return 20
