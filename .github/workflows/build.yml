@@ -86,7 +86,7 @@ jobs:
           V: s
 
       - name: Upload plugin package
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v5
         with:
           name: luci-app-runner-${{ matrix.format }}-${{ matrix.sdk }}
           path: |
