@@ -357,7 +357,7 @@ try {
 	let write_err = false;
 	while (remaining > 0) {
 		let to_read = remaining > 65536 ? 65536 : remaining;
-		let buf = stdin.read(to_read);
+		let buf = fs.stdin.read(to_read);
 		if (!buf || length(buf) == 0)
 			break;
 		let w = out.write(buf);
