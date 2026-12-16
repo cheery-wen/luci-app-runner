@@ -439,6 +439,10 @@ function get_quota_status() {
 	for (let uid in udirs) {
 		if (!is_valid_id(uid)) continue;
 		let udir = UPLOADS_DIR + '/' + uid;
+		if (!is_safe_real_dir(udir)) {
+			if (fs.lstat(udir)) reliable = false;
+			continue;
+		}
 		let m = read_json_file(udir + '/meta.json');
 		let ust = get_dir_bytes_checked(udir, 64);
 		if (!ust.reliable) reliable = false;
@@ -469,7 +473,7 @@ function get_quota_status() {
 				pending_reserved += rem;
 		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling')) {
 			let ubytes = 0;
-			if (type(m.upload_id) == 'string' && is_valid_id(m.upload_id) && fs.stat(UPLOADS_DIR + '/' + m.upload_id)) {
+			if (type(m.upload_id) == 'string' && is_valid_id(m.upload_id) && is_safe_real_dir(UPLOADS_DIR + '/' + m.upload_id)) {
 				let ust2 = get_dir_bytes_checked(UPLOADS_DIR + '/' + m.upload_id, 64);
 				if (!ust2.reliable) reliable = false;
 				ubytes = ust2.bytes;
@@ -670,10 +674,11 @@ function count_active_uploads() {
 	for (let uid in dirs) {
 		if (!is_valid_id(uid)) continue;
 		let udir = UPLOADS_DIR + '/' + uid;
+		let ust = fs.lstat(udir);
+		if (!ust || ust.type != 'directory') continue;
 		let m = read_json_file(udir + '/meta.json');
 		if (!is_valid_upload_meta(m, uid)) {
-			let st = fs.stat(udir);
-			if (st && (time() - int(st.mtime || 0) <= SESSION_TTL_SEC))
+			if (time() - int(ust.mtime || 0) <= SESSION_TTL_SEC)
 				cnt++;
 		} else if (m.status == 'uploading' && (time() - m.created_ts <= SESSION_TTL_SEC)) {
 			cnt++;
@@ -953,12 +958,21 @@ const METHODS = {
 			fail('Runner 临时存储配额已满，请先清理历史文件后重试。');
 		}
 
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR)) {
+			release_lock(RESERVE_LOCK);
+			fail('运行目录安全校验失败，已拒绝创建上传会话。');
+		}
 		let upload_id = random_hex(12);
 		let token = random_hex(24);
 		let udir = UPLOADS_DIR + '/' + upload_id;
 		if (!fs.mkdir(udir, 0700)) {
 			release_lock(RESERVE_LOCK);
 			fail('无法创建上传临时目录。');
+		}
+		if (!is_safe_real_dir(udir)) {
+			rm_rf(udir);
+			release_lock(RESERVE_LOCK);
+			fail('上传临时目录安全校验失败。');
 		}
 
 		let meta = {
@@ -998,12 +1012,17 @@ const METHODS = {
 
 		let udir = UPLOADS_DIR + '/' + upload_id;
 		let ulock = udir + '/.upload.lock';
-		if (!fs.stat(udir))
-			fail('上传会话不存在。');
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir))
+			fail('上传会话不存在或目录安全校验失败。');
 		if (!acquire_lock(ulock))
 			fail('上传目录正在写入中，请稍后重试。');
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir)) {
+			release_lock(ulock);
+			fail('上传会话目录安全校验失败。');
+		}
 
-		let meta = read_json_file(udir + '/meta.json');
+		let mst = fs.lstat(udir + '/meta.json');
+		let meta = (mst && mst.type == 'file') ? read_json_file(udir + '/meta.json') : null;
 		if (!meta || meta.status != 'uploading' || !is_valid_upload_meta(meta, upload_id)) {
 			release_lock(ulock);
 			fail('上传会话不存在、已完成或元数据无效。');
@@ -1113,7 +1132,13 @@ const METHODS = {
 		for (let uid in dirs) {
 			if (!is_valid_id(uid))
 				continue;
-			let meta = read_json_file(UPLOADS_DIR + '/' + uid + '/meta.json');
+			let udir = UPLOADS_DIR + '/' + uid;
+			if (!is_safe_real_dir(udir))
+				continue;
+			let mst = fs.lstat(udir + '/meta.json');
+			if (!mst || mst.type != 'file')
+				continue;
+			let meta = read_json_file(udir + '/meta.json');
 			if (meta && meta.status == 'ready' && validate_ready_upload_file(uid, meta, false).ok) {
 				push(items, {
 					upload_id: meta.upload_id,
@@ -1140,14 +1165,19 @@ const METHODS = {
 		if (!acquire_lock(RESERVE_LOCK))
 			fail('系统繁忙，请稍后重试。');
 		let udir = UPLOADS_DIR + '/' + uid;
-		if (!fs.stat(udir)) {
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir)) {
 			release_lock(RESERVE_LOCK);
-			fail('目标文件不存在。');
+			fail('目标文件不存在或目录安全校验失败。');
 		}
 		let ulock = udir + '/.upload.lock';
 		if (!acquire_lock(ulock)) {
 			release_lock(RESERVE_LOCK);
 			fail('文件正在上传或校验中，请稍后重试。');
+		}
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir)) {
+			release_lock(ulock);
+			release_lock(RESERVE_LOCK);
+			fail('目标文件目录安全校验失败。');
 		}
 		if (is_upload_in_use(uid)) {
 			release_lock(ulock);
@@ -1305,11 +1335,21 @@ const METHODS = {
 
 		let udir = UPLOADS_DIR + '/' + uid;
 		let ulock = udir + '/.upload.lock';
-		if (!fs.stat(udir) || !acquire_lock(ulock)) {
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir)) {
 			release_lock(RESERVE_LOCK);
-			fail('目标文件不存在或正在操作中，请稍后重试。');
+			fail('目标文件不存在或目录安全校验失败。');
 		}
-		let umeta = read_json_file(udir + '/meta.json');
+		if (!acquire_lock(ulock)) {
+			release_lock(RESERVE_LOCK);
+			fail('目标文件正在操作中，请稍后重试。');
+		}
+		if (!is_safe_real_dir(RUNNER_ROOT) || !is_safe_real_dir(UPLOADS_DIR) || !is_safe_real_dir(udir)) {
+			release_lock(ulock);
+			release_lock(RESERVE_LOCK);
+			fail('目标文件目录安全校验失败。');
+		}
+		let umst = fs.lstat(udir + '/meta.json');
+		let umeta = (umst && umst.type == 'file') ? read_json_file(udir + '/meta.json') : null;
 		let rchk = validate_ready_upload_file(uid, umeta, true);
 		if (!rchk.ok) {
 			release_lock(ulock);

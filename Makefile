@@ -67,12 +67,25 @@ define Package/$(PKG_NAME)/prerm
 		done
 		unknown_state=0
 		still_alive=0
+		_pr_barrier_ok=0
 		if [ "$$_pr_locked" -ne 1 ]; then
 			unknown_state=1
 			echo "luci-app-runner: error: failed to acquire .reserve.lock during prerm; aborting destructive uninstall cleanup and preserving /tmp/luci-runner" >&2
 		else
-			printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null || rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null
+			if [ ! -L /tmp/luci-runner/.uninstalling ] && [ ! -L /tmp/luci-runner/.uninstalling.tmp ] && \
+			   printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && \
+			   chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && \
+			   mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null && \
+			   [ -f /tmp/luci-runner/.uninstalling ] && [ ! -L /tmp/luci-runner/.uninstalling ]; then
+				_pr_barrier_ok=1
+			else
+				rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null || true
+				unknown_state=1
+				echo "luci-app-runner: error: failed to establish .uninstalling barrier during prerm; aborting destructive uninstall cleanup and preserving /tmp/luci-runner" >&2
+			fi
 			[ "$$(cat "$$_pr_rlock/owner" 2>/dev/null)" = "$$_pr_owner" ] && rm -rf "$$_pr_rlock" 2>/dev/null || true
+		fi
+		if [ "$$_pr_locked" -eq 1 ] && [ "$$_pr_barrier_ok" -eq 1 ]; then
 		# Returns: 0 = verified alive, 1 = definitely dead, 2 = unknown/unverified
 		is_verified_task_alive() {
 			_pid="$$1"
@@ -373,10 +386,10 @@ define Package/$(PKG_NAME)/prerm
 		fi
 
 		fi
-		if [ "$$still_alive" -eq 0 ] && [ "$$unknown_state" -eq 0 ] && [ ! -L /tmp/luci-runner ]; then
+		if [ "$$_pr_barrier_ok" -eq 1 ] && [ "$$still_alive" -eq 0 ] && [ "$$unknown_state" -eq 0 ] && [ ! -L /tmp/luci-runner ]; then
 			rm -rf /tmp/luci-runner 2>/dev/null || true
 		else
-			rm -f /tmp/luci-runner/.uninstalling 2>/dev/null || true
+			[ "$$_pr_barrier_ok" -eq 1 ] && [ ! -L /tmp/luci-runner/.uninstalling ] && rm -f /tmp/luci-runner/.uninstalling 2>/dev/null || true
 			echo "luci-app-runner: warning: preserving /tmp/luci-runner (still_alive=$$still_alive, unknown_state=$$unknown_state)" >&2
 		fi
 	fi

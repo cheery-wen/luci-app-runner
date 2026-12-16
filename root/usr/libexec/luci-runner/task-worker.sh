@@ -535,7 +535,11 @@ if is_cancel_requested; then
 fi
 release_meta_lock
 
-if [ -e "$RUNNER_ROOT/.uninstalling" ]; then
+is_uninstalling() {
+	[ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]
+}
+
+if is_uninstalling; then
 	log_line "[Runner错误] 系统正在卸载中，已拒绝执行任务。" || true
 	write_meta_locked "failed" 1 "$START_TS" "$(date +%s)" "系统正在卸载中，任务已中止" 0 || true
 	exit 1
@@ -587,6 +591,9 @@ run_with_install_lock() {
 				log_line "[Runner] 检测到其他安装任务正在运行，当前任务进入排队等待..." || true
 				queued_notified=1
 			fi
+			if is_uninstalling; then
+				return 2
+			fi
 			acquire_meta_lock || return 2
 			if is_cancel_requested; then
 				release_meta_lock
@@ -611,6 +618,11 @@ run_with_install_lock() {
 }
 
 run_task_body() {
+	if is_uninstalling; then
+		log_line "[Runner错误] 系统正在卸载中，已拒绝执行任务。" || true
+		write_meta_locked "failed" 1 "$START_TS" "$(date +%s)" "系统正在卸载中，任务已中止" 0 || true
+		return 1
+	fi
 	case "$ACTION" in
 		install_apk|install_ipk)
 			run_with_install_lock || {

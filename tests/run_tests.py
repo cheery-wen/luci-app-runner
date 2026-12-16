@@ -1236,35 +1236,65 @@ assert "runner-progress-indeterminate" in css_txt and "runner-badge-cancelling" 
 print("   OK: all cross-file checks verified")
 
 
-print("55. Testing cleanup.sh INT/TERM signal handling (stop cleanup, release lock & temp files)...")
-with tempfile.TemporaryDirectory() as sig_dir:
-    sr = Path(sig_dir)
-    (sr / "tasks").mkdir()
-    (sr / "uploads").mkdir()
-    (sr / "work").mkdir()
-    # Create an expired upload that cleanup.sh would normally remove, but wrapper bin/sleep slows down lock/scan or we send TERM
-    (sr / "bin_slow").mkdir()
-    # Use a slow awk wrapper or just run cleanup.sh and send TERM during execution
-    # Create 200 expired uploads so cleanup takes >0.3s, send TERM, verify lock & temp cleaned
-    old_ts = int(time.time()) - 999999
-    for idx in range(120):
-        ud = sr / "uploads" / f"{idx:016x}"
-        ud.mkdir()
-        (ud / "meta.json").write_text(json.dumps({"upload_id": f"{idx:016x}", "status": "ready", "created_ts": old_ts}), encoding="utf-8")
-    mp55 = make_mock_proc(sr / "_mp55")
-    tmp_sub = sr / "tmp"
-    tmp_sub.mkdir()
-    proc = subprocess.Popen(
-        ["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
-        env={**os.environ, "RUNNER_ROOT": str(sr), "RUNNER_PROC_DIR": str(mp55), "TMPDIR": str(tmp_sub)},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
-    time.sleep(0.05)
-    proc.terminate()
-    proc.wait(timeout=5)
-    assert not (sr / ".reserve.lock").exists(), "cleanup.sh did not release .reserve.lock on TERM!"
-    leftover_tmp = list(tmp_sub.glob("runner_cleanup.*"))
-    assert not leftover_tmp, f"cleanup.sh left temp files on TERM: {leftover_tmp}"
+print("55. Testing cleanup.sh INT/TERM signal handling (deterministic sync, stop cleanup, release lock & temp files)...")
+import shutil
+real_readlink = shutil.which("readlink") or "/usr/bin/readlink"
+for sig_obj, exp_rc in [(signal.SIGTERM, 143), (signal.SIGINT, 130)]:
+    with tempfile.TemporaryDirectory() as sig_dir:
+        sr = Path(sig_dir)
+        (sr / "tasks").mkdir()
+        (sr / "uploads").mkdir()
+        (sr / "work").mkdir()
+        (sr / "bin_slow").mkdir()
+        old_ts = int(time.time()) - 999999
+        for idx in range(10):
+            ud = sr / "uploads" / f"{idx:016x}"
+            ud.mkdir()
+            (ud / "meta.json").write_text(json.dumps({"upload_id": f"{idx:016x}", "status": "ready", "created_ts": old_ts}), encoding="utf-8")
+            wd = sr / "work" / f"{idx:016x}"
+            wd.mkdir()
+            os.utime(wd, (old_ts, old_ts))
+        rl_wrap = sr / "bin_slow" / "readlink"
+        rl_wrap.write_text(
+            "#!/bin/sh\n"
+            "if [ -d \"$RUNNER_ROOT/.reserve.lock\" ] && [ ! -f \"$RUNNER_ROOT/.ready_for_signal\" ]; then\n"
+            "  : > \"$RUNNER_ROOT/.ready_for_signal\"\n"
+            "  while [ ! -f \"$RUNNER_ROOT/.signal_sent\" ]; do sleep 0.02; done\n"
+            "fi\n"
+            f"exec {real_readlink} \"$@\"\n",
+            encoding="utf-8",
+        )
+        rl_wrap.chmod(0o755)
+        mp55 = make_mock_proc(sr / "_mp55")
+        tmp_sub = sr / "tmp"
+        tmp_sub.mkdir()
+        proc = subprocess.Popen(
+            ["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
+            env={
+                **os.environ,
+                "RUNNER_ROOT": str(sr),
+                "RUNNER_PROC_DIR": str(mp55),
+                "TMPDIR": str(tmp_sub),
+                "PATH": f"{sr / 'bin_slow'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            },
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.time() + 5.0
+        while not (sr / ".ready_for_signal").exists():
+            if proc.poll() is not None or time.time() > deadline:
+                raise AssertionError(f"cleanup.sh did not reach locked signal point for {sig_obj.name}; rc={proc.poll()}")
+            time.sleep(0.02)
+        assert (sr / ".reserve.lock").exists(), f".reserve.lock not held at pause point for {sig_obj.name}"
+        assert list(tmp_sub.glob("runner_cleanup.*")), f"expected temp file during locked cleanup for {sig_obj.name}"
+        proc.send_signal(sig_obj)
+        (sr / ".signal_sent").write_text("1", encoding="utf-8")
+        proc.wait(timeout=5)
+        assert proc.returncode == exp_rc, f"Expected exit {exp_rc} on {sig_obj.name}, got {proc.returncode}"
+        assert not (sr / ".reserve.lock").exists(), f"cleanup.sh did not release .reserve.lock on {sig_obj.name}!"
+        leftover_tmp = list(tmp_sub.glob("runner_cleanup.*"))
+        assert not leftover_tmp, f"cleanup.sh left temp files on {sig_obj.name}: {leftover_tmp}"
+        remaining_work = [p for p in (sr / "work").iterdir() if p.is_dir()]
+        assert len(remaining_work) == 10, f"cleanup.sh did not stop work cleanup on {sig_obj.name}: {len(remaining_work)}"
 print("   OK: cleanup.sh INT/TERM signal handling passed")
 
 print("56. Testing cleanup.sh & RPC cleanup .uninstalling barrier...")
@@ -1337,6 +1367,57 @@ with tempfile.TemporaryDirectory() as rw_dir:
     r_rw2 = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
                 env={**os.environ, "RUNNER_ROOT": str(rr)}, check=False)
     assert r_rw2.returncode != 0 and not rawf.exists(), ".raw_url not cleaned on .uninstalling abort!"
+
+    # Test dangling .uninstalling symlink detection
+    (rr / ".uninstalling").unlink()
+    os.symlink("/nonexistent/uninstall_barrier_target", rr / ".uninstalling")
+    rawf.write_text("https://example.com/pkg.apk?token=secret123\n", encoding="utf-8")
+    (rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
+        "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "starting",
+        "cancel_requested": False, "target_name": "pkg.apk", "target_file": "",
+        "upload_id": "1111222233334444", "url": "https://example.com/pkg.apk?[REDACTED]",
+        "created_ts": int(time.time())
+    }), encoding="utf-8")
+    r_rw3 = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
+                env={**os.environ, "RUNNER_ROOT": str(rr)}, check=False)
+    assert r_rw3.returncode != 0 and not rawf.exists(), "task-worker.sh did not reject dangling .uninstalling symlink or clean .raw_url!"
+    (rr / ".uninstalling").unlink()
+
+    # Test deterministic mid-download SIGTERM .raw_url cleanup
+    (rr / "bin_curl").mkdir()
+    curl_wrap = rr / "bin_curl" / "curl"
+    curl_wrap.write_text(
+        "#!/bin/sh\n"
+        ": > \"$RUNNER_ROOT/.curl_started\"\n"
+        "while [ ! -f \"$RUNNER_ROOT/.curl_signal_sent\" ]; do sleep 0.02; done\n"
+        "exit 143\n",
+        encoding="utf-8",
+    )
+    curl_wrap.chmod(0o755)
+    rawf.write_text("https://93.184.216.34/pkg.apk?token=secret123\n", encoding="utf-8")
+    (rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
+        "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "starting",
+        "cancel_requested": False, "target_name": "pkg.apk", "target_file": "",
+        "upload_id": "1111222233334444", "url": "https://93.184.216.34/pkg.apk?[REDACTED]",
+        "created_ts": int(time.time())
+    }), encoding="utf-8")
+    tw_proc = subprocess.Popen(
+        ["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
+        env={**os.environ, "RUNNER_ROOT": str(rr), "PATH": f"{rr / 'bin_curl'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    dl_deadline = time.time() + 5.0
+    while not (rr / ".curl_started").exists():
+        if tw_proc.poll() is not None or time.time() > dl_deadline:
+            raise AssertionError(f"task-worker.sh did not reach curl wrapper; rc={tw_proc.poll()}")
+        time.sleep(0.02)
+    os.killpg(tw_proc.pid, signal.SIGTERM)
+    (rr / ".curl_signal_sent").write_text("1", encoding="utf-8")
+    tw_proc.wait(timeout=5)
+    assert tw_proc.returncode != 0 and not rawf.exists(), ".raw_url not cleaned on mid-download SIGTERM!"
+    meta_after = json.loads((rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_after.get("url") == "https://93.184.216.34/pkg.apk?token=***" and meta_after.get("status") == "terminated", f"Unexpected meta_after: {meta_after}"
 print("   OK: task-worker.sh .raw_url cleanup passed")
 
 print("59. Verifying Makefile prerm wait count, luci.runner cancel diagnostics & cleanup.sh ShellCheck fixes...")
@@ -1351,6 +1432,13 @@ cl_f = (BASE / "root/usr/libexec/luci-runner/cleanup.sh").read_text(encoding="ut
 assert "set -- $owner_str" not in cl_f
 assert '${_dm#${_pdir}/.delmeta.}' not in cl_f
 assert '${_dm#"${_pdir}/.delmeta."}' in cl_f
+assert "_pr_barrier_ok=0" in mk_f and "_pr_barrier_ok=1" in mk_f
+assert '[ ! -L /tmp/luci-runner/.uninstalling ]' in mk_f
+assert 'if [ "$$_pr_locked" -eq 1 ] && [ "$$_pr_barrier_ok" -eq 1 ]; then' in mk_f
+assert "fs.stat(udir)" not in rp_f
+assert rp_f.count("is_safe_real_dir(udir)") >= 8
+tw_f = (BASE / "root/usr/libexec/luci-runner/task-worker.sh").read_text(encoding="utf-8")
+assert '[ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]' in tw_f
 print("   OK: Makefile prerm, luci.runner diagnostics & cleanup.sh ShellCheck fixes verified")
 
 print("ALL TESTS PASSED")
