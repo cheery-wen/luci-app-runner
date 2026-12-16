@@ -386,9 +386,7 @@ run_logged_cmd() {
 	) 2>&1 | awk -v logf="$LOG_FILE" -v maxb="$MAX_LIVE_LOG_BYTES" -v keepb="$TRIM_KEEP_BYTES" -v sz="$init_sz" '
 	{
 		print $0 >> logf
-		if (fflush() != 0) {
-			exit 41
-		}
+		fflush()
 		sz += length($0) + 1
 		if (sz > maxb) {
 			if (close(logf) != 0) {
