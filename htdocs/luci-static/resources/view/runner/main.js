@@ -598,9 +598,15 @@ return view.extend({
 					'&chunk_index=' + idx +
 					'&token=' + encodeURIComponent(token);
 
+				var sid = (typeof rpc.getSessionID === 'function' ? rpc.getSessionID() : '') || (L.env && L.env.sessionid) || '';
+				var headers = {};
+				if (/^[a-f0-9]{32}$/.test(sid))
+					headers['X-Ubus-Session'] = sid;
+
 				return fetch(url, {
 					method: 'POST',
 					credentials: 'same-origin',
+					headers: headers,
 					body: blob
 				}).then(function(resp) {
 					return resp.json().catch(function() { return {}; }).then(function(j) {
