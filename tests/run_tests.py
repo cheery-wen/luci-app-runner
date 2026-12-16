@@ -1523,7 +1523,7 @@ mk_prerm_sh = mk_prerm_raw.replace("$$", "$")
 mk_prerm_sh = mk_prerm_sh.replace("/etc/init.d/rpcd reload", "true")
 
 scenarios = [
-    "ro_dir",
+    "write_fail",
     "chmod_fail",
     "mv_fail",
     "readback_fail",
@@ -1549,25 +1549,36 @@ for sc in scenarios:
         real_cat = shutil.which("cat") or "/bin/cat"
         real_ls = shutil.which("ls") or "/bin/ls"
 
-        if sc == "chmod_fail":
+        if sc == "write_fail":
+            # Pre-create read-only .uninstalling.tmp so .reserve.lock succeeds but printf > .uninstalling.tmp fails
+            ro_tmp = pr_root / ".uninstalling.tmp"
+            ro_tmp.write_text("readonly", encoding="utf-8")
+            os.chmod(ro_tmp, 0o444)
+        elif sc == "chmod_fail":
             w = bin_wrap / "chmod"
-            w.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            w.write_text(
+                f"#!/bin/sh\ncase \"$*\" in *\\.uninstalling.tmp*) exit 1 ;; esac\nexec {real_chmod} \"$@\"\n",
+                encoding="utf-8",
+            )
             w.chmod(0o755)
         elif sc == "mv_fail":
             w = bin_wrap / "mv"
-            w.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            w.write_text(
+                f"#!/bin/sh\ncase \"$*\" in *\\.uninstalling.tmp*\\.uninstalling*) exit 1 ;; esac\nexec {real_mv} \"$@\"\n",
+                encoding="utf-8",
+            )
             w.chmod(0o755)
         elif sc == "readback_fail":
             w = bin_wrap / "cat"
             w.write_text(
-                f"#!/bin/sh\ncase \"$1\" in *\.uninstalling) echo 'wrong_owner'; exit 0 ;; esac\nexec {real_cat} \"$@\"\n",
+                f"#!/bin/sh\ncase \"$1\" in *\\.uninstalling) echo 'wrong_owner'; exit 0 ;; esac\nexec {real_cat} \"$@\"\n",
                 encoding="utf-8",
             )
             w.chmod(0o755)
         elif sc == "perm_fail":
             w = bin_wrap / "ls"
             w.write_text(
-                f"#!/bin/sh\ncase \"$*\" in *\.uninstalling*) echo '-rw-r--r-- 1 root root 10 Jan 1 00:00 .uninstalling'; exit 0 ;; esac\nexec {real_ls} \"$@\"\n",
+                f"#!/bin/sh\ncase \"$*\" in *\\.uninstalling*) echo '-rw-r--r-- 1 root root 10 Jan 1 00:00 .uninstalling'; exit 0 ;; esac\nexec {real_ls} \"$@\"\n",
                 encoding="utf-8",
             )
             w.chmod(0o755)
@@ -1581,22 +1592,14 @@ for sc in scenarios:
         sc_path.write_text(sc_script, encoding="utf-8")
         sc_path.chmod(0o755)
 
-        if sc == "ro_dir":
-            os.chmod(pr_root, 0o555)
-            # In ro_dir, .reserve.lock mkdir itself fails if pr_root is 0555; test both lock-fail and write-fail:
-            # Create .reserve.lock parent? Actually ro_dir tests lock acquisition failure; to test write-fail specifically,
-            # prerm checks _pr_locked != 1. Both must preserve pr_root!
-        try:
-            r_sc = run(
-                ["sh", str(sc_path)],
-                env={**os.environ, "PATH": f"{bin_wrap}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
-                check=False,
-            )
-        finally:
-            if sc == "ro_dir":
-                os.chmod(pr_root, 0o755)
+        r_sc = run(
+            ["sh", str(sc_path)],
+            env={**os.environ, "PATH": f"{bin_wrap}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+            check=False,
+        )
 
         assert r_sc.returncode == 0, f"prerm failed on {sc}: rc={r_sc.returncode}, stderr={r_sc.stderr}"
+        assert "failed to establish .uninstalling barrier during prerm" in r_sc.stderr, f"Expected barrier error on {sc}, got: {r_sc.stderr}"
         assert (pr_root / "tasks" / "aaaa1111bbbb2222" / "meta.json").exists(), f"tasks deleted on {sc}!"
         assert (pr_root / "uploads" / "1111222233334444" / "keep.txt").exists(), f"uploads deleted on {sc}!"
         assert (pr_root / "work" / "aaaa1111bbbb2222" / "keep.txt").exists(), f"work deleted on {sc}!"
