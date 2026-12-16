@@ -113,10 +113,10 @@ function extract_session_id() {
 
 function verify_luci_acl(sid) {
 	if (!sid)
-		return false;
+		return { ok: false, error: '未登录或缺少上传权限（未收到会话标识）。' };
 	let conn = ubus.connect();
 	if (!conn)
-		return false;
+		return { ok: false, error: '未登录或缺少上传权限（ubus 连接失败）。' };
 	let res = conn.call('session', 'access', {
 		ubus_rpc_session: sid,
 		scope: 'ubus',
@@ -124,7 +124,9 @@ function verify_luci_acl(sid) {
 		function: 'create_upload_session'
 	});
 	conn.disconnect();
-	return res && res.access === true;
+	if (!(res && res.access === true))
+		return { ok: false, error: '未登录或缺少上传权限（ACL 校验失败）。' };
+	return { ok: true };
 }
 
 function is_safe_dir(path) {
@@ -152,8 +154,9 @@ if (getenv('REQUEST_METHOD') != 'POST')
 	send_json('405 Method Not Allowed', { ok: false, error: '仅支持 POST 请求。' });
 
 let sid = extract_session_id();
-if (!verify_luci_acl(sid))
-	send_json('401 Unauthorized', { ok: false, error: '未登录或缺少上传权限（ACL 校验失败）。' });
+let acl = verify_luci_acl(sid);
+if (!acl.ok)
+	send_json('401 Unauthorized', { ok: false, error: acl.error });
 
 let q = parse_query(getenv('QUERY_STRING') || '');
 if (!q)
