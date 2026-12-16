@@ -1720,7 +1720,7 @@ if (ARGV[0] == 'list') {
 	let method = ARGV[1];
 	if (!(method in METHODS))
 		fail('未知的 RPC 方法', -32601);
-	let raw = stdin.read('all');
+	let raw = fs.stdin.read('all');
 	let args = {};
 	if (raw && length(trim(raw)) > 0) {
 		try { args = json(raw) || {}; } catch (e) { fail('请求 JSON 格式无效', -32700); }
