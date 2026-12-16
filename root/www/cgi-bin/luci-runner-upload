@@ -99,13 +99,19 @@ function is_owner_alive(owner_str) {
 	return true;
 }
 
-function extract_session_id() {
-	let hdr_sid = getenv('HTTP_X_UBUS_SESSION') || '';
-	if (match(hdr_sid, /^[a-f0-9]{32}$/))
+function is_valid_sid(s) {
+	return type(s) == 'string' && match(s, /^[a-f0-9]{32}$/) && !match(s, /^0{32}$/);
+}
+
+function extract_session_id(q) {
+	let hdr_sid = trim(getenv('HTTP_X_UBUS_SESSION') || '');
+	if (is_valid_sid(hdr_sid))
 		return hdr_sid;
+	if (q && is_valid_sid(q.sessionid))
+		return q.sessionid;
 	let cookies = parse_cookies(getenv('HTTP_COOKIE') || '');
 	for (let k in ['sysauth_https', 'sysauth_http', 'sysauth']) {
-		if (cookies[k] && match(cookies[k], /^[a-f0-9]{32}$/))
+		if (cookies[k] && is_valid_sid(cookies[k]))
 			return cookies[k];
 	}
 	return '';
@@ -153,12 +159,12 @@ function get_tmp_free_kb() {
 if (getenv('REQUEST_METHOD') != 'POST')
 	send_json('405 Method Not Allowed', { ok: false, error: '仅支持 POST 请求。' });
 
-let sid = extract_session_id();
+let q = parse_query(getenv('QUERY_STRING') || '');
+let sid = extract_session_id(q);
 let acl = verify_luci_acl(sid);
 if (!acl.ok)
 	send_json('401 Unauthorized', { ok: false, error: acl.error });
 
-let q = parse_query(getenv('QUERY_STRING') || '');
 if (!q)
 	send_json('400 Bad Request', { ok: false, error: '请求参数格式无效或存在重复参数。' });
 let upload_id = q.upload_id || '';
