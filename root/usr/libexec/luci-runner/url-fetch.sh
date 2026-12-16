@@ -477,12 +477,21 @@ validate_downloaded_format() {
 			fi
 			;;
 		*.apk)
-			magic2=$(dd if="$fpath" bs=2 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-			magic3=$(dd if="$fpath" bs=3 count=1 2>/dev/null)
-			if [ "$magic2" != "1f8b" ] && [ "$magic3" != "ADB" ]; then
-				log_err "下载的 .apk 文件不是有效的 APK 软件包格式。"
+			fsize=$(wc -c < "$fpath" 2>/dev/null | tr -d ' ')
+			case "$fsize" in
+				''|*[!0-9]*) fsize=0 ;;
+			esac
+			if [ "$fsize" -lt 16 ] 2>/dev/null; then
+				log_err "下载的 .apk 文件过小（小于 16 字节），不是有效的 OpenWrt 25.12 APK v3（ADB）软件包。"
 				return 1
 			fi
+			magic4=$(dd if="$fpath" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+			case "$magic4" in
+				4144422e|41444200|41444263|41444264|41444201|41444202|41444203) ;;
+				*)
+					log_err "下载的 .apk 文件不是有效的 OpenWrt 25.12 APK v3（ADB）软件包格式（已拒绝旧版 gzip 或无效文件头）。"
+					return 1 ;;
+			esac
 			;;
 		*)
 			log_err "不支持的文件扩展名。"
@@ -563,6 +572,7 @@ fi
 TARGET_URL="$1"
 OUT_FILE="$2"
 EXPECTED_SHA256="${3:-}"
+PROGRESS_FILE="${4:-}"
 
 if ! command -v curl >/dev/null 2>&1; then
 	log_err "系统中未找到 curl 工具，无法执行下载。"
@@ -570,11 +580,43 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 OUT_DIR=$(dirname "$OUT_FILE")
+if [ -L "$OUT_DIR" ] || [ -L "$OUT_FILE" ]; then
+	log_err "下载目标路径存在非法符号链接，已拒绝下载。"
+	exit 10
+fi
 avail_kb=$(df -k "$OUT_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
-if [ -n "$avail_kb" ] && [ "$avail_kb" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
+case "$avail_kb" in
+	''|*[!0-9]*)
+		log_err "无法确认目标目录可用空间，为安全起见已拒绝下载。"
+		exit 28 ;;
+esac
+if [ "$avail_kb" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
 	log_err "临时目录可用空间不足（仅 ${avail_kb} KB，至少需要 ${MIN_FREE_KB} KB）。"
 	exit 28
 fi
+
+write_progress() {
+	[ -n "$PROGRESS_FILE" ] || return 0
+	_wp_dl="${1:-0}"
+	_wp_tot="${2:-0}"
+	_wp_pct=0
+	_wp_ind="true"
+	if [ "$_wp_tot" -gt 0 ] 2>/dev/null; then
+		_wp_ind="false"
+		_wp_pct=$(( (_wp_dl * 100) / _wp_tot ))
+		[ "$_wp_pct" -gt 100 ] && _wp_pct=100
+	fi
+	printf '{"downloaded_bytes":%s,"total_bytes":%s,"percent":%s,"indeterminate":%s,"updated_ts":%s}\n' \
+		"$_wp_dl" "$_wp_tot" "$_wp_pct" "$_wp_ind" "$(date +%s)" > "${PROGRESS_FILE}.tmp.$$" 2>/dev/null && \
+		chmod 0600 "${PROGRESS_FILE}.tmp.$$" 2>/dev/null && \
+		mv "${PROGRESS_FILE}.tmp.$$" "$PROGRESS_FILE" 2>/dev/null || rm -f "${PROGRESS_FILE}.tmp.$$"
+}
+
+get_header_content_length() {
+	[ -f "$HDR_FILE" ] || { echo "0"; return 0; }
+	_cl=$(awk 'BEGIN{IGNORECASE=1} /^Content-Length:[ 	]*/ {sub(/^Content-Length:[ 	]*/, ""); sub(/\r$/, ""); gsub(/[^0-9]/, "", $0); val=$0} END{if (val != "") print val; else print "0"}' "$HDR_FILE" 2>/dev/null || echo "0")
+	case "$_cl" in ''|*[!0-9]*) echo "0" ;; *) echo "$_cl" ;; esac
+}
 
 HDR_FILE="${OUT_FILE}.headers"
 TMP_FILE="${OUT_FILE}.part"
@@ -610,6 +652,7 @@ while [ "$HOP" -le "$MAX_REDIRS" ]; do
 		head -c $((MAX_FILESIZE + 1)) < "$FIFO_FILE" > "$TMP_FILE" &
 		HEAD_PID=$!
 
+		write_progress 0 0
 		curl -sS --max-redirs 0 \
 			--proto '=http,https' \
 			--connect-timeout "$CONNECT_TIMEOUT" \
@@ -620,11 +663,26 @@ while [ "$HOP" -le "$MAX_REDIRS" ]; do
 			-D "$HDR_FILE" \
 			-o "$FIFO_FILE" \
 			-w '%{http_code}' \
-			"$NORMALIZED_URL" > "$CODE_FILE" 2> "$ERR_FILE"
+			"$NORMALIZED_URL" > "$CODE_FILE" 2> "$ERR_FILE" &
+		CURL_PID=$!
+		while kill -0 "$CURL_PID" 2>/dev/null; do
+			_p_sz=0
+			[ -f "$TMP_FILE" ] && _p_sz=$(wc -c < "$TMP_FILE" 2>/dev/null | tr -d ' ')
+			case "$_p_sz" in ''|*[!0-9]*) _p_sz=0 ;; esac
+			_p_tot=$(get_header_content_length)
+			write_progress "$_p_sz" "$_p_tot"
+			sleep 1
+		done
+		wait "$CURL_PID"
 		RC=$?
 		wait "$HEAD_PID" 2>/dev/null || true
 		rm -f "$FIFO_FILE"
 		HTTP_CODE=$(cat "$CODE_FILE" 2>/dev/null || true)
+		_p_sz=0
+		[ -f "$TMP_FILE" ] && _p_sz=$(wc -c < "$TMP_FILE" 2>/dev/null | tr -d ' ')
+		case "$_p_sz" in ''|*[!0-9]*) _p_sz=0 ;; esac
+		_p_tot=$(get_header_content_length)
+		write_progress "$_p_sz" "$_p_tot"
 
 		CUR_SZ=0
 		[ -f "$TMP_FILE" ] && CUR_SZ=$(wc -c < "$TMP_FILE" 2>/dev/null | tr -d ' ')

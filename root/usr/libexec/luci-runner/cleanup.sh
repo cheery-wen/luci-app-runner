@@ -29,7 +29,6 @@ record_anomaly() {
 }
 
 MY_PID=$$
-MY_UID=$(id -u 2>/dev/null || echo 1)
 get_proc_start() {
 	pid="$1"
 	if [ -r "/proc/$pid/stat" ]; then
@@ -135,7 +134,7 @@ if ! acquire_dir_lock "$CLEANUP_LOCK_DIR" 40; then
 	exit 1
 fi
 
-FINISHED_INDEX=$(mktemp /tmp/runner_cleanup.XXXXXX 2>/dev/null || echo "/tmp/runner_cleanup.$$")
+FINISHED_INDEX=$(mktemp "${TMPDIR:-/tmp}/runner_cleanup.XXXXXX" 2>/dev/null || echo "${TMPDIR:-/tmp}/runner_cleanup.$$")
 release_all() {
 	rm -f "$FINISHED_INDEX" "${FINISHED_INDEX}.sorted"
 	if [ -f "$CLEANUP_LOCK_DIR/owner" ] && [ "$(cat "$CLEANUP_LOCK_DIR/owner" 2>/dev/null)" = "$MY_OWNER" ]; then
@@ -325,11 +324,13 @@ validate_meta_json() {
 
 is_deleting_in_use() {
 	_chk_ddir="$1"; _chk_wdir="$2"
-	is_dir_in_use_proc "$_chk_ddir"
-	[ $? -ne 1 ] && return 0
+	_idu_rc=0
+	is_dir_in_use_proc "$_chk_ddir" || _idu_rc=$?
+	[ "$_idu_rc" -ne 1 ] && return 0
 	if [ -n "$_chk_wdir" ] && [ -d "$_chk_wdir" ]; then
-		is_dir_in_use_proc "$_chk_wdir"
-		[ $? -ne 1 ] && return 0
+		_idu_rc=0
+		is_dir_in_use_proc "$_chk_wdir" || _idu_rc=$?
+		[ "$_idu_rc" -ne 1 ] && return 0
 	fi
 	return 1
 }
@@ -425,8 +426,9 @@ recover_deleting_dir() {
 				record_anomaly "$_dbase" "deleting_active" "preserved"
 				return 1
 			fi
-			is_dir_in_use_proc "$_ddir"
-			if [ $? -ne 1 ]; then
+			_rec_rc=0
+			is_dir_in_use_proc "$_ddir" || _rec_rc=$?
+			if [ "$_rec_rc" -ne 1 ]; then
 				record_anomaly "$_dbase" "deleting_proc_in_use" "preserved"
 				return 1
 			fi
@@ -443,8 +445,9 @@ recover_deleting_dir() {
 		record_anomaly "$_dbase" "deleting_active_lock" "preserved"
 		return 1
 	fi
-	is_dir_in_use_proc "$_ddir"
-	if [ $? -ne 1 ]; then
+	_rec_rc=0
+	is_dir_in_use_proc "$_ddir" || _rec_rc=$?
+	if [ "$_rec_rc" -ne 1 ]; then
 		record_anomaly "$_dbase" "deleting_proc_in_use" "preserved"
 		return 1
 	fi
@@ -491,7 +494,7 @@ cleanup_orphan_delmeta() {
 
 is_active_status() {
 	case "$1" in
-		starting|queued|running) return 0 ;;
+		starting|queued|running|cancelling) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -535,7 +538,7 @@ if [ -d "$RUNNER_ROOT/tasks" ]; then
 		# Validate critical metadata fields: preserve task if corrupted/incomplete
 		meta_valid=1
 		case "$status" in
-			starting|queued|running|success|failed|terminated) ;;
+			starting|queued|running|cancelling|success|failed|terminated) ;;
 			*) meta_valid=0 ;;
 		esac
 		case "${created_ts:-}" in
@@ -778,7 +781,7 @@ if [ -d "$RUNNER_ROOT/work" ]; then
 		_del_ref=0
 		for _dm in "$RUNNER_ROOT/tasks"/.delmeta..deleting.*; do
 			[ -f "$_dm" ] || continue
-			if grep -q ""$wtid"" "$_dm" 2>/dev/null; then
+			if grep -qF -- "$wtid" "$_dm" 2>/dev/null; then
 				_del_ref=1; break
 			fi
 		done

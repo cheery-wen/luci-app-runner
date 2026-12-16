@@ -162,6 +162,18 @@ with tempfile.TemporaryDirectory() as tmpdir:
     (root / "uploads" / "1111222233334444").mkdir(parents=True, exist_ok=True)
     script_path = root / "uploads" / "1111222233334444" / "test.sh"
     script_path.write_text("#!/bin/sh\necho \"ARGC=$#\"\necho \"ARG1=$1\"\necho \"ARG2=$2\"\necho \"ARG3=$3\"\nexit 0\n", encoding="utf-8")
+    import hashlib
+    script_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
+    (root / "uploads" / "1111222233334444" / "meta.json").write_text(json.dumps({
+        "upload_id": "1111222233334444",
+        "status": "ready",
+        "filename": "test.sh",
+        "ext": "sh",
+        "size": script_path.stat().st_size,
+        "sha256": script_sha,
+        "file_path": str(script_path),
+        "created_ts": int(time.time()),
+    }), encoding="utf-8")
 
     t1 = root / "tasks" / "aaaa1111bbbb2222"
     t1.mkdir()
@@ -212,6 +224,17 @@ with tempfile.TemporaryDirectory() as tmpdir:
     (root / "uploads" / "3333444455556666").mkdir(parents=True, exist_ok=True)
     big_script = root / "uploads" / "3333444455556666" / "big.sh"
     big_script.write_text("#!/bin/sh\ni=0\nwhile [ $i -lt 500 ]; do echo '0123456789abcdef0123456789abcdef'; i=$((i+1)); done\nsleep 2\n", encoding="utf-8")
+    big_sha = hashlib.sha256(big_script.read_bytes()).hexdigest()
+    (root / "uploads" / "3333444455556666" / "meta.json").write_text(json.dumps({
+        "upload_id": "3333444455556666",
+        "status": "ready",
+        "filename": "big.sh",
+        "ext": "sh",
+        "size": big_script.stat().st_size,
+        "sha256": big_sha,
+        "file_path": str(big_script),
+        "created_ts": int(time.time()),
+    }), encoding="utf-8")
     (t_log / "meta.json").write_text(json.dumps({
         "task_id": "cccc3333dddd4444",
         "action": "run_sh",
@@ -296,6 +319,11 @@ with tempfile.TemporaryDirectory() as tmp3:
     (r3 / "uploads" / "1234123412341234").mkdir(parents=True, exist_ok=True)
     s3 = r3 / "uploads" / "1234123412341234" / "rc7.sh"
     s3.write_text("#!/bin/sh\ni=0\nwhile [ $i -lt 100 ]; do echo '0123456789abcdef0123456789abcdef'; i=$((i+1)); done\nexit 7\n", encoding="utf-8")
+    (r3 / "uploads" / "1234123412341234" / "meta.json").write_text(json.dumps({
+        "upload_id": "1234123412341234", "status": "ready", "filename": "rc7.sh", "ext": "sh",
+        "size": s3.stat().st_size, "sha256": hashlib.sha256(s3.read_bytes()).hexdigest(),
+        "file_path": str(s3), "created_ts": int(time.time())
+    }), encoding="utf-8")
     t3 = r3 / "tasks" / "777788889999aaaa"
     t3.mkdir()
     (t3 / "meta.json").write_text(json.dumps({
@@ -348,6 +376,11 @@ with tempfile.TemporaryDirectory() as tmp5:
     (r5 / "uploads" / "5555666677778888").mkdir(parents=True, exist_ok=True)
     s5 = r5 / "uploads" / "5555666677778888" / "utf8.sh"
     s5.write_text("#!/bin/sh\ni=0\nwhile [ $i -lt 60 ]; do echo '第'$i'行：测试中文UTF-8多字节日志截断完整性验证'; i=$((i+1)); done\nexit 0\n", encoding="utf-8")
+    (r5 / "uploads" / "5555666677778888" / "meta.json").write_text(json.dumps({
+        "upload_id": "5555666677778888", "status": "ready", "filename": "utf8.sh", "ext": "sh",
+        "size": s5.stat().st_size, "sha256": hashlib.sha256(s5.read_bytes()).hexdigest(),
+        "file_path": str(s5), "created_ts": int(time.time())
+    }), encoding="utf-8")
     t5 = r5 / "tasks" / "88889999aaaabbbb"
     t5.mkdir()
     (t5 / "meta.json").write_text(json.dumps({
@@ -1007,7 +1040,7 @@ with tempfile.TemporaryDirectory() as tmp24:
 
 print("47. Testing Makefile prerm unified /proc scan (without tasks dir) & PGID reuse guard...")
 mk_v6 = (BASE / "Makefile").read_text(encoding="utf-8")
-assert "if [ -d /tmp/luci-runner ]; then" in mk_v6
+assert "if [ -L /tmp/luci-runner ]; then" in mk_v6 and "elif [ -d /tmp/luci-runner ]; then" in mk_v6
 assert "if [ -d /tmp/luci-runner/tasks ]; then" in mk_v6
 assert '# 6. Strict 3-state /proc scan across tasks, uploads, and work' in mk_v6
 assert 'kill -0 "-$$_pgid" 2>/dev/null && return 2' in mk_v6
@@ -1024,5 +1057,182 @@ assert "let grp_st = verify_task_group_state(meta);" in rpcd_v6
 assert "function validate_ready_upload_file(uid, umeta, verify_hash)" in rpcd_v6
 assert "validate_ready_upload_file(uid, meta, false).ok" in rpcd_v6
 print("   OK: luci.runner PGID reuse guard & mandatory upload SHA-256 validation verified")
+
+
+print("49. Testing strict OpenWrt 25.12 APK v3 (ADB) format validation in url-fetch.sh...")
+with tempfile.TemporaryDirectory() as apk_dir:
+    ad = Path(apk_dir)
+    uf = BASE / "root/usr/libexec/luci-runner/url-fetch.sh"
+    # Legacy gzip .apk must be rejected
+    gz_apk = ad / "legacy.apk"
+    gz_apk.write_bytes(b"\x1f\x8b\x08\x00" + b"\x00" * 32)
+    assert run(["sh", str(uf), "--check-format", str(gz_apk)], check=False).returncode != 0, "Legacy gzip APK must be rejected!"
+    # 3-byte ADB stub must be rejected
+    stub_apk = ad / "stub.apk"
+    stub_apk.write_bytes(b"ADB")
+    assert run(["sh", str(uf), "--check-format", str(stub_apk)], check=False).returncode != 0, "3-byte ADB stub must be rejected!"
+    # Short (<16 byte) ADB. must be rejected
+    short_apk = ad / "short.apk"
+    short_apk.write_bytes(b"ADB.12345")
+    assert run(["sh", str(uf), "--check-format", str(short_apk)], check=False).returncode != 0, "Short ADB APK must be rejected!"
+    # Valid >=16 byte ADB. / ADBc must be accepted
+    valid_apk = ad / "valid.apk"
+    valid_apk.write_bytes(b"ADB." + b"\x00" * 28)
+    assert run(["sh", str(uf), "--check-format", str(valid_apk)], check=False).returncode == 0, "Valid ADB. APK v3 must be accepted!"
+    valid_adbc = ad / "valid_c.apk"
+    valid_adbc.write_bytes(b"ADBc" + b"\x00" * 28)
+    assert run(["sh", str(uf), "--check-format", str(valid_adbc)], check=False).returncode == 0, "Valid ADBc APK v3 must be accepted!"
+print("   OK: strict OpenWrt 25.12 APK v3 (ADB) validation passed")
+
+print("50. Testing 3-state df space check & 16384 KB threshold in task-worker.sh and url-fetch.sh...")
+with tempfile.TemporaryDirectory() as df_dir:
+    dr = Path(df_dir)
+    (dr / "tasks").mkdir()
+    (dr / "uploads" / "aaaabbbbccccdddd").mkdir(parents=True)
+    (dr / "work").mkdir()
+    (dr / "bin_fail").mkdir()
+    (dr / "bin_low").mkdir()
+    # Failing df wrapper (unparseable/non-zero)
+    df_fail = dr / "bin_fail" / "df"
+    df_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    df_fail.chmod(0o755)
+    # Low-space df wrapper (10240 KB < 16384 KB)
+    df_low = dr / "bin_low" / "df"
+    df_low.write_text("#!/bin/sh\necho 'Filesystem 1K-blocks Used Available Use% Mounted on'\necho 'tmpfs 65536 55296 10240 84% /tmp'\n", encoding="utf-8")
+    df_low.chmod(0o755)
+
+    sc = dr / "uploads" / "aaaabbbbccccdddd" / "s.sh"
+    sc.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    import hashlib
+    sc_sha = hashlib.sha256(sc.read_bytes()).hexdigest()
+    (dr / "uploads" / "aaaabbbbccccdddd" / "meta.json").write_text(json.dumps({
+        "upload_id": "aaaabbbbccccdddd",
+        "status": "ready",
+        "filename": "s.sh",
+        "ext": "sh",
+        "size": sc.stat().st_size,
+        "sha256": sc_sha,
+        "file_path": str(sc),
+        "created_ts": int(time.time()),
+    }), encoding="utf-8")
+    td = dr / "tasks" / "1111222233334444"
+    td.mkdir()
+    (td / "meta.json").write_text(json.dumps({
+        "task_id": "1111222233334444",
+        "action": "run_sh",
+        "status": "starting",
+        "cancel_requested": False,
+        "target_name": "s.sh",
+        "target_file": str(sc),
+        "upload_id": "aaaabbbbccccdddd",
+        "created_ts": int(time.time()),
+    }), encoding="utf-8")
+
+    r_df_fail = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "1111222233334444"],
+                    env={**os.environ, "RUNNER_ROOT": str(dr), "PATH": f"{dr / 'bin_fail'}:{os.environ['PATH']}"}, check=False)
+    assert r_df_fail.returncode != 0, "task-worker must reject when df fails!"
+    r_df_low = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "1111222233334444"],
+                   env={**os.environ, "RUNNER_ROOT": str(dr), "PATH": f"{dr / 'bin_low'}:{os.environ['PATH']}"}, check=False)
+    assert r_df_low.returncode != 0, "task-worker must reject when free space < 16384 KB!"
+
+    r_uf_fail = run(["sh", str(BASE / "root/usr/libexec/luci-runner/url-fetch.sh"), "https://example.com/a.sh", str(dr / "uploads" / "out.sh")],
+                    env={**os.environ, "PATH": f"{dr / 'bin_fail'}:{os.environ['PATH']}"}, check=False)
+    assert r_uf_fail.returncode == 28, f"url-fetch must exit 28 when df fails, got {r_uf_fail.returncode}"
+    r_uf_low = run(["sh", str(BASE / "root/usr/libexec/luci-runner/url-fetch.sh"), "https://example.com/a.sh", str(dr / "uploads" / "out.sh")],
+                   env={**os.environ, "PATH": f"{dr / 'bin_low'}:{os.environ['PATH']}"}, check=False)
+    assert r_uf_low.returncode == 28, f"url-fetch must exit 28 when free space < 16384 KB, got {r_uf_low.returncode}"
+print("   OK: 3-state df check & 16384 KB threshold passed")
+
+print("51. Testing task-worker.sh .uninstalling barrier & symlink guard...")
+with tempfile.TemporaryDirectory() as ub_dir:
+    ur = Path(ub_dir)
+    (ur / "tasks" / "1111222233334444").mkdir(parents=True)
+    (ur / "uploads" / "aaaabbbbccccdddd").mkdir(parents=True)
+    (ur / "work").mkdir()
+    (ur / ".uninstalling").write_text("123:1:abc\n", encoding="utf-8")
+    sc2 = ur / "uploads" / "aaaabbbbccccdddd" / "s.sh"
+    sc2.write_text("#!/bin/sh\necho should_not_run\n", encoding="utf-8")
+    (ur / "tasks" / "1111222233334444" / "meta.json").write_text(json.dumps({
+        "task_id": "1111222233334444",
+        "action": "run_sh",
+        "status": "starting",
+        "cancel_requested": False,
+        "target_name": "s.sh",
+        "target_file": str(sc2),
+        "upload_id": "aaaabbbbccccdddd",
+        "created_ts": int(time.time()),
+    }), encoding="utf-8")
+    r_un = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "1111222233334444"],
+               env={**os.environ, "RUNNER_ROOT": str(ur)}, check=False)
+    assert r_un.returncode != 0, "task-worker must refuse to run when .uninstalling exists!"
+    (ur / ".uninstalling").unlink()
+    # Symlinked uploads/<uid> must be rejected
+    outside = ur / "outside_secret"
+    outside.mkdir()
+    (outside / "s.sh").write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+    import shutil
+    shutil.rmtree(ur / "uploads" / "aaaabbbbccccdddd")
+    os.symlink(str(outside), ur / "uploads" / "aaaabbbbccccdddd")
+    r_sym = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "1111222233334444"],
+                env={**os.environ, "RUNNER_ROOT": str(ur)}, check=False)
+    assert r_sym.returncode != 0, "task-worker must reject symlinked upload dir!"
+print("   OK: .uninstalling barrier & symlink guard passed")
+
+print("52. Testing main.js parseShellArgs double-quote backslash escaping...")
+js_code = (BASE / "htdocs/luci-static/resources/view/runner/main.js").read_text(encoding="utf-8")
+fn_start = js_code.index("function parseShellArgs(raw)")
+fn_end = js_code.index("function statusBadge(status)")
+parse_fn = js_code[fn_start:fn_end]
+node_test = parse_fn + r"""
+const MAX_ARG_LEN = 1024, MAX_SCRIPT_ARGS = 64, MAX_TOTAL_ARGS_LEN = 8192;
+const out = parseShellArgs('"a\\nb" "c\\"d" "e\\\\f" "g\\$h" "i\\`j" \\k');
+const exp = ['a\\nb', 'c"d', 'e\\f', 'g$h', 'i`j', 'k'];
+if (JSON.stringify(out) !== JSON.stringify(exp)) {
+  console.error('Mismatch:', out, '!=', exp);
+  process.exit(1);
+}
+console.log('PARSE_OK');
+"""
+r_node = run(["node", "-e", node_test])
+assert "PARSE_OK" in r_node.stdout
+print("   OK: parseShellArgs double-quote backslash escaping passed")
+
+print("53. Testing cleanup.sh preservation of cancelling tasks...")
+with tempfile.TemporaryDirectory() as c_dir:
+    cr = Path(c_dir)
+    (cr / "tasks" / "aaaa1111bbbb2222").mkdir(parents=True)
+    (cr / "uploads").mkdir()
+    (cr / "work").mkdir()
+    (cr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
+        "task_id": "aaaa1111bbbb2222",
+        "action": "run_sh",
+        "status": "cancelling",
+        "pid": os.getpid(),
+        "pgid": os.getpid(),
+        "proc_start": 1,
+        "created_ts": int(time.time()) - 700000,
+    }), encoding="utf-8")
+    r_cl = run(["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
+               env={**os.environ, "RUNNER_ROOT": str(cr), "TASK_TTL_SEC": "10"})
+    res_cl = json.loads(r_cl.stdout)
+    assert not any(a["type"] == "invalid_fields" for a in res_cl.get("anomalies", [])), f"cancelling flagged invalid: {res_cl}"
+print("   OK: cleanup.sh cancelling status handling passed")
+
+print("54. Verifying cross-file fixes (quota, concurrency, SHA-256, workflow, README, CSS)...")
+rpcd_txt = (BASE / "root/usr/libexec/rpcd/luci.runner").read_text(encoding="utf-8")
+assert "const DEFAULT_DOWNLOAD_RESERVE = MAX_UPLOAD_BYTES;" in rpcd_txt
+assert "const MAX_ACTIVE_TASKS =" in rpcd_txt and "count_active_tasks() >= MAX_ACTIVE_TASKS" in rpcd_txt
+assert "if (m.source != 'url')" not in rpcd_txt.split("validate_ready_upload_file")[1][:900]
+assert "meta.status = 'cancelling';" in rpcd_txt
+assert "download_progress: dp" in rpcd_txt
+cgi_txt = (BASE / "root/www/cgi-bin/luci-runner-upload").read_text(encoding="utf-8")
+assert "return -1;" in cgi_txt and ".uninstalling" in cgi_txt
+wf_txt = (BASE / ".github/workflows/build.yml").read_text(encoding="utf-8")
+assert "actions/checkout@v5" in wf_txt and "actions/upload-artifact@v5" in wf_txt
+rm_txt = (BASE / "README.md").read_text(encoding="utf-8")
+assert "luci-app-runner_1.0.0-1_all.ipk" in rm_txt and "abuild-sign" not in rm_txt
+css_txt = (BASE / "htdocs/luci-static/resources/runner/runner.css").read_text(encoding="utf-8")
+assert "runner-progress-indeterminate" in css_txt and "runner-badge-cancelling" in css_txt
+print("   OK: all cross-file checks verified")
 
 print("ALL TESTS PASSED")

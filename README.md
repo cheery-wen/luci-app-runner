@@ -9,7 +9,7 @@
 - **分块上传与配额控制**：通过独立 CGI 端点进行二进制分块上传，强制校验 LuCI `ubus` 会话与 ACL 权限，支持上传令牌、会话绑定、严格分块顺序、重复提交拦截、单文件最大 256 MiB（前后端统一固定分块 1 MiB，尾块按剩余字节对齐）、最多 10 个并发上传会话及 512 MiB Runner 临时总配额（含未写入预留量统计）。
 - **安全 URL 下载（SSRF 防护与硬限制）**：支持 `http://` / `https://` 远程下载，最多 5 跳单跳手动重定向，显式禁用代理环境变量（`--noproxy '*'`），拦截回环、内网、链路本地、NAT64/6to4/Teredo/文档网段、尾点/整数/十六进制/八进制 IPv4 绕过及多 `Location` 头，使用 `--resolve` 绑定 DNS 解析结果并逐跳复检，通过 FIFO + `head -c` 硬限制下载体积不超过 256 MiB（未知/分块传输同样生效），并发下载上限 5 个；下载的脚本不自动执行。
 - **任务排队、锁协议与取消**：安装任务通过 `flock`（或 owner 核验目录锁）互斥排队；全局 `.reserve.lock`、任务 `.meta.lock`、上传 `.upload.lock` 及恢复锁 `.recover.lock` 均采用 `PID:proc_start:nonce` 三字段严格核验；取消任务时校验进程组（`PGID`）并执行 `TERM` → 等待 → `KILL` → 退出复核。
-- **实时日志与清理**：服务端单任务实时日志上限 5 MiB（按 UTF-8 多字节边界安全截断，避免中文乱码），每次轮询读取 64 KiB；前端展示最新 512 KB 尾部，支持关键词搜索、复制、下载（受服务端 5 MiB 与前端 8 MiB 上限约束）及刷新后通过 `sessionStorage` 恢复任务与滚动状态；`cleanup.sh` 保护活动及元数据异常的任务目录并输出 `anomalies` 诊断数组，默认保留已完成任务 7 天 / 最多 50 条、已完成上传 24 小时、未完成上传会话 1 小时。
+- **实时日志与清理**：服务端单任务实时日志上限 5 MiB（按 UTF-8 多字节边界安全截断，避免中文乱码），每次轮询读取 64 KiB；前端展示最新 512 KB 尾部，支持关键词搜索、复制、下载（受服务端 5 MiB 与前端 8 MiB 上限约束）及刷新后通过 `sessionStorage` 恢复任务与滚动状态；清理需由用户在界面点击「清理过期任务与临时文件」手动触发（或由管理员自行配置 `cron` 调用 `cleanup.sh`），默认不会后台自动定期执行；`cleanup.sh` 保护活动及元数据异常的任务目录并输出 `anomalies` 诊断数组，默认清理超过 7 天或超出 50 条上限的已完成任务、超过 24 小时的已完成上传及超过 1 小时的未完成上传会话。
 
 ## 依赖项
 
@@ -22,9 +22,8 @@
 请使用受信任签名的正式构建包，或先在构建机完成签名并将公钥安装到目标设备的 `/etc/apk/keys/` 目录后再正常安装（严禁默认关闭或绕过 APK 签名信任校验）：
 
 ```sh
-# 1. 若为本地自构建包，先在构建环境配置签名密钥并签名：
-#    abuild-keygen -a -i   # 生成签名私钥与公钥（*.rsa / *.rsa.pub）
-#    abuild-sign -k /path/to/private.rsa /tmp/luci-app-runner-1.0.0-r1.apk
+# 1. 若为本地使用 OpenWrt 25.12.6 SDK 自构建 APK（v3 / ADB 格式），请在构建环境中配置 APK 签名密钥
+#    （如使用 OpenWrt SDK 构建签名或 apk mkpkg --sign 进行签名；请勿混用 Alpine 旧版签名工具）。
 # 2. 将对应的受信任公钥复制到设备 /etc/apk/keys/ 目录，再执行正常受信任安装：
 apk update
 apk add /tmp/luci-app-runner-1.0.0-r1.apk
@@ -34,7 +33,7 @@ apk add /tmp/luci-app-runner-1.0.0-r1.apk
 
 ```sh
 opkg update
-opkg install /tmp/luci-app-runner_1.0.0-r1_all.ipk
+opkg install /tmp/luci-app-runner_1.0.0-1_all.ipk
 ```
 
 > 卸载阶段（`prerm`）会遍历全部任务目录并核验所有活动进程组，若存在未退出进程或无法确认状态的异常任务目录，将保留 `/tmp/luci-runner` 并输出警告。

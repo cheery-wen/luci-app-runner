@@ -120,7 +120,10 @@ function parseShellArgs(raw) {
 	for (var i = 0; i < s.length; i++) {
 		var ch = s[i];
 		if (esc) {
-			cur += ch;
+			if (quote === '"' && ch !== '"' && ch !== '\\' && ch !== '$' && ch !== '`')
+				cur += '\\' + ch;
+			else
+				cur += ch;
 			hasToken = true;
 			esc = false;
 			continue;
@@ -181,6 +184,7 @@ function statusBadge(status) {
 		running: ['运行中', 'runner-badge runner-badge-running'],
 		success: ['成功', 'runner-badge runner-badge-success'],
 		failed: ['失败', 'runner-badge runner-badge-failed'],
+		cancelling: ['取消中', 'runner-badge runner-badge-cancelling'],
 		terminated: ['已终止', 'runner-badge runner-badge-terminated']
 	};
 	var info = map[status] || [status || '未知', 'runner-badge'];
@@ -199,7 +203,7 @@ function actionLabel(action) {
 }
 
 function isActiveStatus(st) {
-	return st === 'starting' || st === 'queued' || st === 'running';
+	return st === 'starting' || st === 'queued' || st === 'running' || st === 'cancelling';
 }
 
 return view.extend({
@@ -378,7 +382,13 @@ return view.extend({
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, 'URL 远程下载（含 SSRF 防护与安全确认）'),
-				E('div', { class: 'runner-form-row' }, [urlInput, urlShaInput, urlBtn])
+				E('div', { class: 'runner-form-row' }, [urlInput, urlShaInput, urlBtn]),
+				E('div', { id: 'runner-url-progress-wrap', style: 'display:none;' }, [
+					E('div', { class: 'runner-progress-wrap' }, [
+						E('div', { class: 'runner-progress-bar', id: 'runner-url-progress-bar' })
+					]),
+					E('div', { id: 'runner-url-progress-text', style: 'font-size:0.85rem;opacity:0.85;' }, '')
+				])
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '已就绪文件列表'),
@@ -406,7 +416,7 @@ return view.extend({
 						class: 'cbi-button cbi-button-reset',
 						id: 'runner-cleanup-btn',
 						click: function() { self.runCleanup(); }
-					}, '清理过期文件与日志')
+					}, '手动清理过期任务与临时文件')
 				]),
 				E('div', { class: 'runner-table-scroll' }, [
 					E('table', { class: 'table' }, [
@@ -817,7 +827,10 @@ return view.extend({
 							callCancelTask(t.task_id).then(function(r) {
 								if (!r || !r.ok)
 									throw new Error((r && r.error) || '终止任务失败');
-								ui.addNotification(null, E('p', '已终止任务：' + (t.target_name || t.task_id)), 'info');
+								if (r.status === 'cancelling')
+									ui.addNotification(null, E('p', r.message || ('正在终止任务：' + (t.target_name || t.task_id))), 'warning');
+								else
+									ui.addNotification(null, E('p', '已终止任务：' + (t.target_name || t.task_id)), 'info');
 								return self.refreshLists();
 							}).catch(function(err) {
 								ui.addNotification(null, E('p', '终止任务失败：' + err.message), 'error');
@@ -825,7 +838,7 @@ return view.extend({
 								delete self.inFlightOps[opKey];
 							});
 						}
-					}, '终止') : E('button', {
+					}, t.status === 'cancelling' ? '重试终止' : '终止') : E('button', {
 						class: 'cbi-button cbi-button-remove',
 						disabled: self.inFlightOps[opKey] ? true : null,
 						click: function() {
@@ -898,6 +911,27 @@ return view.extend({
 			if (self.logErrShown) {
 				self.logErrShown = false;
 				self.showLogError('');
+			}
+			var urlWrap = document.getElementById('runner-url-progress-wrap');
+			var urlBar = document.getElementById('runner-url-progress-bar');
+			var urlTxt = document.getElementById('runner-url-progress-text');
+			if (urlWrap && urlBar && urlTxt) {
+				if (res.download_progress && isActiveStatus(res.status)) {
+					var dp = res.download_progress;
+					urlWrap.style.display = 'block';
+					if (dp.indeterminate) {
+						urlBar.className = 'runner-progress-bar runner-progress-indeterminate';
+						urlBar.style.width = '100%';
+						urlTxt.textContent = '正在下载：已接收 ' + formatBytes(dp.downloaded_bytes || 0) + '（总大小未知）';
+					} else {
+						urlBar.className = 'runner-progress-bar';
+						var pct = Math.max(0, Math.min(100, dp.percent || 0));
+						urlBar.style.width = pct + '%';
+						urlTxt.textContent = '正在下载：' + formatBytes(dp.downloaded_bytes || 0) + ' / ' + formatBytes(dp.total_bytes || 0) + '（' + pct + '%）';
+					}
+				} else {
+					urlWrap.style.display = 'none';
+				}
 			}
 			if (res.reset) {
 				self.rawLogText = '';

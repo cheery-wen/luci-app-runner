@@ -19,19 +19,39 @@ const START_TIMEOUT_SEC = 15;          // Timeout for 'starting' state
 const SESSION_TTL_SEC = 3600;          // Unified 1h session TTL
 const MAX_ACTIVE_UPLOADS = 10;
 const MAX_ACTIVE_DOWNLOADS = 5;
+const MAX_ACTIVE_TASKS = int(getenv('RUNNER_MAX_ACTIVE_TASKS') || 8);
 const MAX_TOTAL_RUNNER_BYTES = 536870912; // 512 MiB total temp quota
-const DEFAULT_DOWNLOAD_RESERVE = 33554432; // 32 MiB initial reservation per active URL download
+const DEFAULT_DOWNLOAD_RESERVE = MAX_UPLOAD_BYTES; // 256 MiB reservation per active URL download
 const MIN_TMP_FREE_KB = 16384;         // 16 MiB minimum free /tmp
 const MAX_SCRIPT_ARGS = 64;
 const MAX_ARG_LEN = 1024;
 const MAX_TOTAL_ARGS_LEN = 8192;
 
+function is_safe_real_dir(path) {
+	let st = fs.lstat(path);
+	return st && st.type == 'directory';
+}
+
+function check_not_uninstalling() {
+	if (fs.lstat(RUNNER_ROOT + '/.uninstalling'))
+		fail('系统正在卸载中，已拒绝新操作。');
+}
+
 function ensure_dirs() {
 	for (let d in [RUNNER_ROOT, UPLOADS_DIR, TASKS_DIR, WORK_DIR]) {
-		if (!fs.stat(d))
-			fs.mkdir(d, 0700);
-		else
+		let st = fs.lstat(d);
+		if (st) {
+			if (st.type != 'directory')
+				fail('运行目录安全校验失败（检测到非法符号链接或非目录）：' + d);
 			fs.chmod(d, 0700);
+		} else {
+			if (!fs.mkdir(d, 0700))
+				fail('无法创建运行目录：' + d);
+			let st2 = fs.lstat(d);
+			if (!st2 || st2.type != 'directory')
+				fail('运行目录创建后安全校验失败：' + d);
+			fs.chmod(d, 0700);
+		}
 	}
 }
 
@@ -290,9 +310,11 @@ function cmd_stdout(argv) {
 function get_avail_kb(path) {
 	let out = cmd_stdout(['df', '-k', path]);
 	let lines = split(out, '\n');
-	if (length(lines) < 2) return 0;
+	if (length(lines) < 2) return -1;
 	let cols = split(trim(lines[1]), /\s+/);
-	return int(cols[3] || 0);
+	if (length(cols) < 4 || !match(cols[3], /^[0-9]+$/))
+		return -1;
+	return int(cols[3]);
 }
 
 function get_dir_bytes_checked(path, max_depth) {
@@ -369,11 +391,11 @@ function is_valid_upload_meta(m, expected_uid) {
 		let uid = expected_uid || m.upload_id;
 		if (type(m.file_path) != 'string' || m.file_path != (UPLOADS_DIR + '/' + uid + '/' + m.filename))
 			return false;
+		if (type(m.sha256) != 'string' || !match(m.sha256, /^[a-f0-9]{64}$/))
+			return false;
 		if (m.source != 'url') {
 			let expected_chunks = int((rsz + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES);
 			if (type(m.total_chunks) != 'int' || m.total_chunks != expected_chunks) return false;
-			if (type(m.sha256) != 'string' || !match(m.sha256, /^[a-f0-9]{64}$/))
-				return false;
 		}
 	}
 	return true;
@@ -392,10 +414,8 @@ function validate_ready_upload_file(uid, umeta, verify_hash) {
 		let actual_sha = compute_sha256(umeta.file_path);
 		if (!match(actual_sha, /^[a-f0-9]{64}$/))
 			return { ok: false, error: '无法计算目标文件 SHA-256 摘要，已拒绝执行。' };
-		if (umeta.source != 'url' || (umeta.sha256 && length(umeta.sha256) > 0)) {
-			if (actual_sha != umeta.sha256)
-				return { ok: false, error: '目标文件 SHA-256 校验失败，已拒绝执行。' };
-		}
+		if (!match(umeta.sha256 || '', /^[a-f0-9]{64}$/) || actual_sha != umeta.sha256)
+			return { ok: false, error: '目标文件 SHA-256 校验失败或缺失摘要，已拒绝执行。' };
 		if (umeta.expected_sha256 && length(umeta.expected_sha256) > 0 && actual_sha != umeta.expected_sha256)
 			return { ok: false, error: '目标文件与预期 SHA-256 不一致，已拒绝执行。' };
 	}
@@ -404,7 +424,7 @@ function validate_ready_upload_file(uid, umeta, verify_hash) {
 
 function is_valid_task_meta(m) {
 	if (type(m) != 'object') return false;
-	if (!(m.status in ['starting', 'queued', 'running', 'success', 'failed', 'terminated'])) return false;
+	if (!(m.status in ['starting', 'queued', 'running', 'cancelling', 'success', 'failed', 'terminated'])) return false;
 	if (type(m.created_ts) != 'int' || m.created_ts <= 0 || m.created_ts > time() + 60) return false;
 	if (type(m.action) != 'string' || (!(m.action in ACTION_EXT_MAP) && m.action != 'download_url')) return false;
 	return true;
@@ -447,7 +467,7 @@ function get_quota_status() {
 			let rem = DEFAULT_DOWNLOAD_RESERVE - wbytes;
 			if (rem > 0)
 				pending_reserved += rem;
-		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running')) {
+		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling')) {
 			let ubytes = 0;
 			if (type(m.upload_id) == 'string' && is_valid_id(m.upload_id) && fs.stat(UPLOADS_DIR + '/' + m.upload_id)) {
 				let ust2 = get_dir_bytes_checked(UPLOADS_DIR + '/' + m.upload_id, 64);
@@ -484,8 +504,15 @@ function check_file_magic(path, ext) {
 	if (ext == 'ipk')
 		return (ord(head, 0) == 0x1f && ord(head, 1) == 0x8b) || substr(head, 0, 7) == '!<arch>';
 
-	if (ext == 'apk')
-		return (ord(head, 0) == 0x1f && ord(head, 1) == 0x8b) || substr(head, 0, 3) == 'ADB';
+	if (ext == 'apk') {
+		let fst = fs.lstat(path);
+		if (!fst || int(fst.size || 0) < 16 || length(head) < 4)
+			return false;
+		if (substr(head, 0, 3) != 'ADB')
+			return false;
+		let b3 = ord(head, 3);
+		return b3 == 0x2e || b3 == 0x00 || b3 == 0x63 || b3 == 0x64 || b3 == 0x01 || b3 == 0x02 || b3 == 0x03;
+	}
 
 	return false;
 }
@@ -549,7 +576,24 @@ function reconcile_task(tid) {
 	if (!meta)
 		return null;
 
-	if (meta.status == 'starting' || meta.status == 'queued' || meta.status == 'running') {
+	if (meta.status == 'cancelling') {
+		let grp = verify_task_group_state(meta);
+		if (grp == 'dead') {
+			let ldir = tdir + '/.meta.lock';
+			if (acquire_lock(ldir)) {
+				let fresh = read_json_file(mpath) || meta;
+				if (fresh.status == 'cancelling' && verify_task_group_state(fresh) == 'dead') {
+					fresh.status = 'terminated';
+					fresh.exit_code = fresh.exit_code >= 0 ? fresh.exit_code : 143;
+					fresh.end_ts = fresh.end_ts > 0 ? fresh.end_ts : time();
+					fresh.message = '任务已被用户终止';
+					write_json_file(mpath, fresh);
+					meta = fresh;
+				}
+				release_lock(ldir);
+			}
+		}
+	} else if (meta.status == 'starting' || meta.status == 'queued' || meta.status == 'running') {
 		let alive = is_task_group_alive(meta);
 		let timed_out_starting = (meta.status == 'starting' && (!meta.pid || meta.pid <= 0) && (time() - int(meta.created_ts || 0) > START_TIMEOUT_SEC));
 
@@ -606,6 +650,23 @@ function count_active_uploads() {
 	return cnt;
 }
 
+function count_active_tasks() {
+	let dirs = fs.lsdir(TASKS_DIR) || [];
+	let cnt = 0;
+	for (let tid in dirs) {
+		if (!is_valid_id(tid)) continue;
+		let m = reconcile_task(tid);
+		if (!is_valid_task_meta(m)) {
+			let st = fs.stat(TASKS_DIR + '/' + tid);
+			if (st && (time() - int(st.mtime || 0) <= SESSION_TTL_SEC))
+				cnt++;
+		} else if (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling') {
+			cnt++;
+		}
+	}
+	return cnt;
+}
+
 function count_active_downloads() {
 	let dirs = fs.lsdir(TASKS_DIR) || [];
 	let cnt = 0;
@@ -616,7 +677,7 @@ function count_active_downloads() {
 			let st = fs.stat(TASKS_DIR + '/' + tid);
 			if (st && (time() - int(st.mtime || 0) <= SESSION_TTL_SEC))
 				cnt++;
-		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running')) {
+		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling')) {
 			cnt++;
 		}
 	}
@@ -717,7 +778,47 @@ function execute_staged_delete(staged) {
 		printf '''{"del_id":"%s","owner":"%s","status":"deleting","target_type":"%s","target_id":"%s","work_dir":"%s","created_ts":%s,"updated_ts":%s}\n''' "$_did" "$_owner" "$_ttype" "$_tid" "$_wdir" "$_cts" "$_now" > "${_dmeta}.tmp.$$" 2>/dev/null && mv "${_dmeta}.tmp.$$" "$_dmeta" 2>/dev/null || { rm -f "${_dmeta}.tmp.$$"; exit 1; }
 		rm -rf "$_dpath"
 		if [ ! -e "$_dpath" ]; then
-			[ -n "$_wdir" ] && [ -d "$_wdir" ] && rm -rf "$_wdir"
+			if [ -n "$_wdir" ] && [ -d "$_wdir" ]; then
+				_in_use=0
+				if [ -L "$_wdir" ] || [ ! -d /proc ] || [ ! -r /proc/self/stat ] || [ ! -r /proc/self/fd ]; then
+					_in_use=1
+				else
+					_wcan=$(readlink -f "$_wdir" 2>/dev/null || true)
+					_wcan="${_wcan%/}"
+					_wraw="${_wdir%/}"
+					if [ -z "$_wcan" ]; then
+						_in_use=1
+					else
+						for _wp in /proc/[0-9]*; do
+							[ -d "$_wp" ] || continue
+							_wk=0; [ ! -s "$_wp/cmdline" ] && [ -r "$_wp/fd" ] && _wk=1
+							if [ -L "$_wp/cwd" ]; then
+								_wc=$(readlink "$_wp/cwd" 2>/dev/null || true); _wc="${_wc% (deleted)}"
+								if [ -n "$_wc" ]; then
+									case "$_wc" in "$_wcan"|"$_wcan/"*|"$_wraw"|"$_wraw/"*) _in_use=1; break ;; esac
+								elif [ "$_wk" -eq 0 ] && [ -d "$_wp" ]; then _in_use=1; break; fi
+							elif [ "$_wk" -eq 0 ] && [ -d "$_wp" ]; then _in_use=1; break; fi
+							if [ -d "$_wp/fd" ]; then
+								if [ ! -r "$_wp/fd" ] || [ ! -x "$_wp/fd" ]; then [ -d "$_wp" ] && { _in_use=1; break; }; continue; fi
+								for _wfd in "$_wp"/fd/*; do
+									[ -L "$_wfd" ] || continue
+									_wf=$(readlink "$_wfd" 2>/dev/null || true); _wf="${_wf% (deleted)}"
+									if [ -n "$_wf" ]; then
+										case "$_wf" in "$_wcan"|"$_wcan/"*|"$_wraw"|"$_wraw/"*) _in_use=1; break ;; esac
+									elif [ -L "$_wfd" ]; then _in_use=1; break; fi
+								done
+								[ "$_in_use" -eq 1 ] && break
+							elif [ "$_wk" -eq 0 ] && [ -d "$_wp" ]; then _in_use=1; break; fi
+						done
+					fi
+				fi
+				if [ "$_in_use" -eq 1 ]; then
+					_now=$(date +%s)
+					printf '''{"del_id":"%s","owner":"%s","status":"work_preserved","target_type":"%s","target_id":"%s","work_dir":"%s","created_ts":%s,"updated_ts":%s}\n''' "$_did" "$_owner" "$_ttype" "$_tid" "$_wdir" "$_cts" "$_now" > "${_dmeta}.tmp.$$" 2>/dev/null && mv "${_dmeta}.tmp.$$" "$_dmeta" 2>/dev/null || rm -f "${_dmeta}.tmp.$$"
+					exit 0
+				fi
+				rm -rf "$_wdir"
+			fi
 			rm -f "$_dmeta"
 			exit 0
 		fi
@@ -775,6 +876,7 @@ const METHODS = {
 	},
 
 	create_upload_session: function(args) {
+		check_not_uninstalling();
 		let info = sanitize_filename(args.filename);
 		if (!info)
 			fail('文件名不合法，仅支持 .apk、.ipk、.run、.sh 文件且不得包含特殊路径字符。');
@@ -801,8 +903,12 @@ const METHODS = {
 			release_lock(RESERVE_LOCK);
 			fail('存储空间统计异常（存在深层嵌套或不可读目录），请先清理后重试。');
 		}
-		let tmp_avail = get_avail_kb('/tmp');
-		if (tmp_avail > 0 && ((tmp_avail * 1024) - qst.pending_reserved < total_size + (MIN_TMP_FREE_KB * 1024))) {
+		let tmp_avail = get_avail_kb(RUNNER_ROOT);
+		if (tmp_avail < 0) {
+			release_lock(RESERVE_LOCK);
+			fail('无法确认 /tmp 可用空间，为安全起见已拒绝创建上传会话。');
+		}
+		if ((tmp_avail * 1024) - qst.pending_reserved < total_size + (MIN_TMP_FREE_KB * 1024)) {
 			release_lock(RESERVE_LOCK);
 			fail('临时目录可用空间不足（含活动任务预留空间），无法容纳该上传文件。');
 		}
@@ -853,6 +959,7 @@ const METHODS = {
 	},
 
 	finalize_upload: function(args) {
+		check_not_uninstalling();
 		let upload_id = args.upload_id;
 		if (!is_valid_id(upload_id))
 			fail('无效的上传 ID。');
@@ -994,6 +1101,7 @@ const METHODS = {
 	},
 
 	delete_upload: function(args) {
+		check_not_uninstalling();
 		let uid = args.upload_id;
 		if (!is_valid_id(uid))
 			fail('无效的文件 ID。');
@@ -1024,6 +1132,7 @@ const METHODS = {
 	},
 
 	fetch_url: function(args) {
+		check_not_uninstalling();
 		let url = trim(args.url || '');
 		if (!match(url, /^https?:\/\/.+/))
 			fail('仅支持 http:// 或 https:// 下载地址。');
@@ -1054,8 +1163,12 @@ const METHODS = {
 			release_lock(RESERVE_LOCK);
 			fail('存储空间统计异常（存在深层嵌套或不可读目录），请先清理后重试。');
 		}
-		let tmp_avail = get_avail_kb('/tmp');
-		if (tmp_avail > 0 && ((tmp_avail * 1024) - qst.pending_reserved < DEFAULT_DOWNLOAD_RESERVE + (MIN_TMP_FREE_KB * 1024))) {
+		let tmp_avail = get_avail_kb(RUNNER_ROOT);
+		if (tmp_avail < 0) {
+			release_lock(RESERVE_LOCK);
+			fail('无法确认 /tmp 可用空间，为安全起见已拒绝启动下载。');
+		}
+		if ((tmp_avail * 1024) - qst.pending_reserved < DEFAULT_DOWNLOAD_RESERVE + (MIN_TMP_FREE_KB * 1024)) {
 			release_lock(RESERVE_LOCK);
 			fail('临时目录可用空间不足（含活动任务预留空间），无法启动下载。');
 		}
@@ -1124,6 +1237,7 @@ const METHODS = {
 	},
 
 	start_task: function(args) {
+		check_not_uninstalling();
 		let uid = args.upload_id;
 		let action = args.action;
 		if (!is_valid_id(uid))
@@ -1189,6 +1303,28 @@ const METHODS = {
 			release_lock(ulock);
 			release_lock(RESERVE_LOCK);
 			fail('该文件已有正在运行或排队中的任务，请勿重复提交。');
+		}
+		if (count_active_tasks() >= MAX_ACTIVE_TASKS) {
+			release_lock(ulock);
+			release_lock(RESERVE_LOCK);
+			fail(sprintf('同时运行的任务过多（上限 %d 个），请等待部分任务完成后重试。', MAX_ACTIVE_TASKS));
+		}
+		let tmp_avail = get_avail_kb(RUNNER_ROOT);
+		if (tmp_avail < 0 || tmp_avail < MIN_TMP_FREE_KB) {
+			release_lock(ulock);
+			release_lock(RESERVE_LOCK);
+			fail('无法确认 /tmp 可用空间或可用空间不足 16 MiB，已拒绝启动任务。');
+		}
+		if (action == 'install_apk' || action == 'install_ipk') {
+			let pkg_bytes = int(umeta.size != null ? umeta.size : umeta.total_size);
+			let pkg_kb = int((pkg_bytes + 1023) / 1024);
+			let ov_path = fs.stat('/overlay') ? '/overlay' : '/';
+			let ov_avail = get_avail_kb(ov_path);
+			if (ov_avail < 0 || ov_avail < (MIN_TMP_FREE_KB + pkg_kb * 2)) {
+				release_lock(ulock);
+				release_lock(RESERVE_LOCK);
+				fail(sprintf('目标存储空间不足或无法确认（剩余 %d KB，至少需要 %d KB）。', ov_avail, MIN_TMP_FREE_KB + pkg_kb * 2));
+			}
 		}
 
 		let task_id = random_hex(12);
@@ -1329,6 +1465,9 @@ const METHODS = {
 		}
 		release_lock(ldir);
 
+		let dp = null;
+		if (meta.action == 'download_url')
+			dp = read_json_file(tdir + '/progress.json');
 		respond({
 			ok: true,
 			task_id: args.task_id,
@@ -1340,7 +1479,8 @@ const METHODS = {
 			next_offset: next_offset,
 			total_size: total_size,
 			reset: reset,
-			has_more: next_offset < total_size
+			has_more: next_offset < total_size,
+			download_progress: dp
 		});
 	},
 
@@ -1361,25 +1501,21 @@ const METHODS = {
 			release_lock(ldir);
 			fail('任务元数据损坏。');
 		}
-		if (meta.status != 'starting' && meta.status != 'queued' && meta.status != 'running') {
+		if (meta.status != 'starting' && meta.status != 'queued' && meta.status != 'running' && meta.status != 'cancelling') {
 			release_lock(ldir);
 			fail('该任务已结束，无需终止。');
 		}
 
 		meta.cancel_requested = true;
-		meta.status = 'terminated';
-		meta.exit_code = 143;
-		meta.end_ts = time();
-		meta.message = '任务已被用户终止';
+		meta.status = 'cancelling';
+		meta.message = '正在终止任务及进程组...';
 		if (!write_json_file(mpath, meta)) {
 			release_lock(ldir);
-			fail('更新任务终止状态失败。');
+			fail('更新任务取消中状态失败。');
 		}
 		release_lock(ldir);
 
 		let grp_st = verify_task_group_state(meta);
-		if (grp_st == 'unknown')
-			fail('无法核验后台进程或进程组身份（可能存在 PGID 重用、proc_start 缺失或 /proc 不可读），已拒绝发送终止信号。');
 		if (grp_st == 'alive') {
 			if (meta.pgid && meta.pgid > 1 && meta.pgid == meta.pid)
 				system(['/bin/kill', '-TERM', sprintf('-%d', meta.pgid)]);
@@ -1392,8 +1528,6 @@ const METHODS = {
 					break;
 			}
 			let after_st = verify_task_group_state(meta);
-			if (after_st == 'unknown')
-				fail('主进程退出后进程组仍存在且身份无法确认，已停止发送强制终止信号。');
 			if (after_st == 'alive') {
 				if (meta.pgid && meta.pgid > 1 && meta.pgid == meta.pid)
 					system(['/bin/kill', '-KILL', sprintf('-%d', meta.pgid)]);
@@ -1401,14 +1535,39 @@ const METHODS = {
 					system(['/bin/kill', '-KILL', sprintf('%d', meta.pid)]);
 				system(['/bin/sleep', '0.5']);
 			}
-			if (verify_task_group_state(meta) != 'dead')
-				fail('已发送终止信号，但后台进程或子进程仍未退出。');
 		}
 
-		respond({ ok: true });
+		let final_st = verify_task_group_state(meta);
+		if (final_st == 'dead') {
+			if (acquire_lock(ldir)) {
+				let fresh = read_json_file(mpath) || meta;
+				fresh.cancel_requested = true;
+				fresh.status = 'terminated';
+				fresh.exit_code = 143;
+				fresh.end_ts = fresh.end_ts > 0 ? fresh.end_ts : time();
+				fresh.message = '任务已被用户终止';
+				write_json_file(mpath, fresh);
+				release_lock(ldir);
+			}
+			respond({ ok: true, status: 'terminated' });
+		}
+
+		let msg = (final_st == 'unknown')
+			? '无法确认后台进程或进程组是否已完全退出，任务保持取消中状态，请稍后重试取消。'
+			: '已发送终止信号，但后台进程或子进程仍未退出，任务保持取消中状态，可重试取消。';
+		if (acquire_lock(ldir)) {
+			let fresh = read_json_file(mpath) || meta;
+			if (fresh.status == 'cancelling') {
+				fresh.message = msg;
+				write_json_file(mpath, fresh);
+			}
+			release_lock(ldir);
+		}
+		respond({ ok: true, status: 'cancelling', retryable: true, message: msg });
 	},
 
 	delete_task: function(args) {
+		check_not_uninstalling();
 		if (!is_valid_id(args.task_id))
 			fail('无效的任务 ID。');
 		if (!acquire_lock(RESERVE_LOCK))

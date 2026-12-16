@@ -237,12 +237,38 @@ else
 fi
 URL=$(redact_url "$RAW_URL")
 
+is_safe_real_dir() {
+	[ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ]
+}
+
 verify_upload_target_file() {
 	case "$UPLOAD_ID" in ''|*[!a-f0-9]*) return 1 ;; esac
 	case "$TARGET_NAME" in ''|*/*|*..*) return 1 ;; esac
+	is_safe_real_dir "$RUNNER_ROOT" || return 1
+	is_safe_real_dir "$RUNNER_ROOT/uploads" || return 1
+	is_safe_real_dir "$RUNNER_ROOT/uploads/$UPLOAD_ID" || return 1
 	_expected_tf="$RUNNER_ROOT/uploads/$UPLOAD_ID/$TARGET_NAME"
 	[ "$TARGET_FILE" = "$_expected_tf" ] || return 1
-	[ -f "$TARGET_FILE" ] && [ ! -L "$TARGET_FILE" ] && [ -s "$TARGET_FILE" ]
+	[ -f "$TARGET_FILE" ] && [ ! -L "$TARGET_FILE" ] && [ -s "$TARGET_FILE" ] || return 1
+	_umeta="$RUNNER_ROOT/uploads/$UPLOAD_ID/meta.json"
+	[ -f "$_umeta" ] && [ ! -L "$_umeta" ] || return 1
+	_meta_sha=""
+	if command -v jsonfilter >/dev/null 2>&1; then
+		_meta_sha=$(jsonfilter -i "$_umeta" -e '@.sha256' 2>/dev/null || true)
+	elif command -v ucode >/dev/null 2>&1; then
+		_meta_sha=$(RUNNER_MF="$_umeta" ucode -e "import * as fs from 'fs'; let m = json(fs.readfile(getenv('RUNNER_MF'))); if (m && m.sha256) print(m.sha256);" 2>/dev/null || true)
+	else
+		_meta_sha=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_umeta" 2>/dev/null | head -n1)
+	fi
+	_meta_sha=$(printf '%s' "$_meta_sha" | tr 'A-F' 'a-f')
+	printf '%s' "$_meta_sha" | grep -qE '^[0-9a-f]{64}$' || return 1
+	_actual_sha=$(sha256sum "$TARGET_FILE" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f')
+	[ -n "$_actual_sha" ] && [ "$_actual_sha" = "$_meta_sha" ] || return 1
+	if [ -n "$EXPECTED_SHA256" ]; then
+		_exp_sha=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')
+		[ "$_actual_sha" = "$_exp_sha" ] || return 1
+	fi
+	return 0
 }
 EXPECTED_SHA256=$(read_meta_str "expected_sha256")
 CREATED_TS=$(read_meta_num "created_ts")
@@ -251,7 +277,7 @@ CREATED_TS=$(read_meta_num "created_ts")
 is_cancel_requested() {
 	cur_st=$(read_meta_str "status")
 	cur_cr=$(read_meta_bool "cancel_requested")
-	[ "$cur_st" = "terminated" ] || [ "$cur_cr" = "true" ]
+	[ "$cur_st" = "terminated" ] || [ "$cur_st" = "cancelling" ] || [ "$cur_cr" = "true" ]
 }
 
 write_meta_locked() {
@@ -400,13 +426,83 @@ release_install_lock() {
 	fi
 }
 
+is_dir_in_use_proc() {
+	_tw_dir="$1"
+	[ -n "$_tw_dir" ] || return 1
+	[ -d /proc ] && [ -r /proc/self/stat ] && [ -r /proc/self/fd ] || return 2
+	_tw_can=$(readlink -f "$_tw_dir" 2>/dev/null || true)
+	[ -n "$_tw_can" ] || return 2
+	_tw_base="${_tw_can%/}"
+	_tw_raw="${_tw_dir%/}"
+	_tw_incomplete=0
+	for _tw_p in /proc/[0-9]*; do
+		[ -d "$_tw_p" ] || continue
+		_tw_k=0
+		if [ ! -s "$_tw_p/cmdline" ] && [ -r "$_tw_p/fd" ]; then
+			_tw_k=1
+		fi
+		if [ -L "$_tw_p/cwd" ]; then
+			_tw_cwd=$(readlink "$_tw_p/cwd" 2>/dev/null || true)
+			if [ -n "$_tw_cwd" ]; then
+				_tw_cwd="${_tw_cwd% (deleted)}"
+				case "$_tw_cwd" in
+					"$_tw_base"|"$_tw_base/"*|"$_tw_raw"|"$_tw_raw/"*) return 0 ;;
+				esac
+			elif [ "$_tw_k" -eq 0 ] && [ -d "$_tw_p" ]; then
+				_tw_incomplete=1
+			fi
+		elif [ "$_tw_k" -eq 0 ] && [ -d "$_tw_p" ]; then
+			_tw_incomplete=1
+		fi
+		if [ -d "$_tw_p/fd" ]; then
+			if [ ! -r "$_tw_p/fd" ] || [ ! -x "$_tw_p/fd" ]; then
+				[ -d "$_tw_p" ] && _tw_incomplete=1
+				continue
+			fi
+			for _tw_fd in "$_tw_p"/fd/*; do
+				[ -L "$_tw_fd" ] || continue
+				_tw_fdt=$(readlink "$_tw_fd" 2>/dev/null || true)
+				if [ -n "$_tw_fdt" ]; then
+					_tw_fdt="${_tw_fdt% (deleted)}"
+					case "$_tw_fdt" in
+						"$_tw_base"|"$_tw_base/"*|"$_tw_raw"|"$_tw_raw/"*) return 0 ;;
+					esac
+				elif [ -L "$_tw_fd" ]; then
+					_tw_incomplete=1
+				fi
+			done
+		elif [ "$_tw_k" -eq 0 ] && [ -d "$_tw_p" ]; then
+			_tw_incomplete=1
+		fi
+	done
+	[ "$_tw_incomplete" -eq 1 ] && return 2
+	return 1
+}
+
+safe_remove_work_dir() {
+	[ -n "$WORK_DIR" ] || return 0
+	[ -d "$WORK_DIR" ] || return 0
+	if [ -L "$WORK_DIR" ]; then
+		log_line "[Runner警告] 工作目录异常为符号链接，已拒绝删除：$WORK_DIR" || true
+		return 1
+	fi
+	_srw_rc=0
+	is_dir_in_use_proc "$WORK_DIR" || _srw_rc=$?
+	if [ "$_srw_rc" -ne 1 ]; then
+		log_line "[Runner提示] 工作目录仍被进程引用或状态未知，已保留交由后续清理：$WORK_DIR" || true
+		return 1
+	fi
+	rm -rf "$WORK_DIR"
+	return 0
+}
+
 on_term() {
 	TERMINATED=1
 	log_line "[Runner] 收到终止信号，任务已取消。" || true
 	write_meta_locked "terminated" 143 "$START_TS" "$(date +%s)" "任务已被用户终止" 1 || true
 	release_meta_lock
 	release_install_lock
-	rm -rf "$WORK_DIR"
+	safe_remove_work_dir || true
 	exit 143
 }
 trap on_term TERM INT
@@ -423,6 +519,12 @@ if is_cancel_requested; then
 	exit 143
 fi
 release_meta_lock
+
+if [ -e "$RUNNER_ROOT/.uninstalling" ]; then
+	log_line "[Runner错误] 系统正在卸载中，已拒绝执行任务。" || true
+	write_meta_locked "failed" 1 "$START_TS" "$(date +%s)" "系统正在卸载中，任务已中止" 0 || true
+	exit 1
+fi
 
 write_meta_locked "starting" -1 "$START_TS" 0 "后台进程已启动，正在初始化..." 0 || exit 143
 
@@ -441,11 +543,16 @@ diagnose_pkg_error() {
 	fi
 }
 
+MIN_FREE_KB=16384
+
 check_free_space_kb() {
-	mount_pt="/overlay"
+	mount_pt="${1:-/overlay}"
 	[ -d "$mount_pt" ] || mount_pt="/"
 	avail_kb=$(df -k "$mount_pt" 2>/dev/null | awk 'NR==2 {print $4}')
-	[ -n "$avail_kb" ] && echo "$avail_kb" || echo "0"
+	case "$avail_kb" in
+		''|*[!0-9]*) echo "-1" ;;
+		*) echo "$avail_kb" ;;
+	esac
 }
 
 run_with_install_lock() {
@@ -503,18 +610,33 @@ run_task_body() {
 			}
 			log_line "[Runner] 开始安装任务：$TARGET_NAME ($ACTION)" || true
 
-			avail_kb=$(check_free_space_kb)
-			log_line "[Runner] 当前可用存储空间：${avail_kb} KB" || true
-			if [ "$avail_kb" -gt 0 ] && [ "$avail_kb" -lt 256 ]; then
-				log_line "[Runner错误] 可用存储空间不足（仅 ${avail_kb} KB），已终止安装。" || true
+			if ! verify_upload_target_file; then
+				log_line "[Runner错误] 目标安装包路径校验、符号链接或 SHA-256 校验失败：$TARGET_NAME" || true
+				release_install_lock
+				return 2
+			fi
+
+			pkg_bytes=$(wc -c < "$TARGET_FILE" 2>/dev/null | tr -d ' ')
+			case "$pkg_bytes" in ''|*[!0-9]*) pkg_bytes=0 ;; esac
+			pkg_kb=$(( (pkg_bytes + 1023) / 1024 ))
+			req_kb=$((MIN_FREE_KB + pkg_kb * 2))
+			avail_kb=$(check_free_space_kb "/overlay")
+			if [ "$avail_kb" -lt 0 ] 2>/dev/null; then
+				log_line "[Runner错误] 无法确认目标存储可用空间，为安全起见已终止安装。" || true
 				release_install_lock
 				return 28
 			fi
-
-			if ! verify_upload_target_file; then
-				log_line "[Runner错误] 目标安装包路径校验失败或文件异常：$TARGET_NAME" || true
+			log_line "[Runner] 当前可用存储空间：${avail_kb} KB（至少需要 ${req_kb} KB）" || true
+			if [ "$avail_kb" -lt "$req_kb" ] 2>/dev/null; then
+				log_line "[Runner错误] 可用存储空间不足（仅 ${avail_kb} KB，需要 ${req_kb} KB），已终止安装。" || true
 				release_install_lock
-				return 2
+				return 28
+			fi
+			tmp_kb=$(check_free_space_kb "$RUNNER_ROOT")
+			if [ "$tmp_kb" -lt 0 ] 2>/dev/null || [ "$tmp_kb" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
+				log_line "[Runner错误] /tmp 可用空间不足或无法确认（${tmp_kb} KB），已终止安装。" || true
+				release_install_lock
+				return 28
 			fi
 
 			if [ "$ACTION" = "install_apk" ]; then
@@ -552,14 +674,31 @@ run_task_body() {
 			log_line "[Runner] 开始执行脚本：$TARGET_NAME ($ACTION)" || true
 
 			if ! verify_upload_target_file; then
-				log_line "[Runner错误] 目标脚本路径校验失败或文件异常：$TARGET_NAME" || true
+				log_line "[Runner错误] 目标脚本路径校验、符号链接或 SHA-256 校验失败：$TARGET_NAME" || true
 				return 2
 			fi
 
-			mkdir -p "$WORK_DIR" && chmod 0700 "$WORK_DIR" && mkdir -p "$WORK_DIR/.worker.lock" && printf '%s\n' "$MY_OWNER" > "$WORK_DIR/.worker.lock/owner" || return 1
+			tmp_kb=$(check_free_space_kb "$RUNNER_ROOT")
+			if [ "$tmp_kb" -lt 0 ] 2>/dev/null || [ "$tmp_kb" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
+				log_line "[Runner错误] /tmp 可用空间不足或无法确认（${tmp_kb} KB），已终止执行。" || true
+				return 28
+			fi
+
+			is_safe_real_dir "$RUNNER_ROOT/work" || {
+				if [ -L "$RUNNER_ROOT/work" ] || { [ -e "$RUNNER_ROOT/work" ] && [ ! -d "$RUNNER_ROOT/work" ]; }; then
+					log_line "[Runner错误] work 根目录异常或为符号链接。" || true
+					return 1
+				fi
+				mkdir -p "$RUNNER_ROOT/work" && chmod 0700 "$RUNNER_ROOT/work" || return 1
+			}
+			if [ -L "$WORK_DIR" ]; then
+				log_line "[Runner错误] 工作目录异常为符号链接。" || true
+				return 1
+			fi
+			mkdir -p "$WORK_DIR" && chmod 0700 "$WORK_DIR" && [ ! -L "$WORK_DIR" ] && mkdir -p "$WORK_DIR/.worker.lock" && printf '%s\n' "$MY_OWNER" > "$WORK_DIR/.worker.lock/owner" || return 1
 			RUN_COPY="$WORK_DIR/$(basename "$TARGET_FILE")"
 			cp "$TARGET_FILE" "$RUN_COPY" && chmod 0700 "$RUN_COPY" || {
-				rm -rf "$WORK_DIR"
+				safe_remove_work_dir || true
 				return 1
 			}
 
@@ -582,7 +721,7 @@ run_task_body() {
 				RC=$?
 			fi
 
-			rm -rf "$WORK_DIR"
+			safe_remove_work_dir || true
 			return "$RC"
 			;;
 
@@ -593,11 +732,26 @@ run_task_body() {
 			}
 			log_line "[Runner] 开始下载任务：$URL" || true
 
-			DL_DIR="$RUNNER_ROOT/uploads/$UPLOAD_ID"
-			mkdir -p "$DL_DIR" && chmod 0700 "$DL_DIR" || return 1
-			DL_FILE="$DL_DIR/$TARGET_NAME"
+			tmp_kb=$(check_free_space_kb "$RUNNER_ROOT")
+			if [ "$tmp_kb" -lt 0 ] 2>/dev/null || [ "$tmp_kb" -lt "$MIN_FREE_KB" ] 2>/dev/null; then
+				log_line "[Runner错误] /tmp 可用空间不足或无法确认（${tmp_kb} KB），已终止下载。" || true
+				return 28
+			fi
 
-			run_logged_cmd "$SCRIPT_DIR/url-fetch.sh" "$RAW_URL" "$DL_FILE" "$EXPECTED_SHA256"
+			is_safe_real_dir "$RUNNER_ROOT" && is_safe_real_dir "$RUNNER_ROOT/uploads" || {
+				log_line "[Runner错误] 上传根目录异常或为符号链接。" || true
+				return 1
+			}
+			DL_DIR="$RUNNER_ROOT/uploads/$UPLOAD_ID"
+			if [ -L "$DL_DIR" ]; then
+				log_line "[Runner错误] 下载目标目录异常为符号链接。" || true
+				return 1
+			fi
+			mkdir -p "$DL_DIR" && chmod 0700 "$DL_DIR" && [ ! -L "$DL_DIR" ] || return 1
+			DL_FILE="$DL_DIR/$TARGET_NAME"
+			PROGRESS_FILE="$TASK_DIR/progress.json"
+
+			run_logged_cmd "$SCRIPT_DIR/url-fetch.sh" "$RAW_URL" "$DL_FILE" "$EXPECTED_SHA256" "$PROGRESS_FILE"
 			RC=$?
 			rm -f "$URL_RAW_FILE" 
 			if [ "$RC" -eq 0 ] && [ -s "$DL_FILE" ]; then

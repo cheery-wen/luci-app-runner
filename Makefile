@@ -22,8 +22,15 @@ include $(TOPDIR)/feeds/luci/luci.mk
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	mkdir -p /tmp/luci-runner/uploads /tmp/luci-runner/tasks /tmp/luci-runner/work
-	chmod 0700 /tmp/luci-runner /tmp/luci-runner/uploads /tmp/luci-runner/tasks /tmp/luci-runner/work
+	for _d in /tmp/luci-runner /tmp/luci-runner/uploads /tmp/luci-runner/tasks /tmp/luci-runner/work; do
+		if [ -L "$$_d" ] || { [ -e "$$_d" ] && [ ! -d "$$_d" ]; }; then
+			echo "luci-app-runner: error: unsafe runtime path $$_d" >&2
+			exit 1
+		fi
+		mkdir -p "$$_d" || exit 1
+		[ ! -L "$$_d" ] && [ -d "$$_d" ] || { echo "luci-app-runner: error: unsafe runtime path $$_d" >&2; exit 1; }
+		chmod 0700 "$$_d" || exit 1
+	done
 	chmod 0755 /www/cgi-bin/luci-runner-upload /usr/libexec/rpcd/luci.runner /usr/libexec/luci-runner/*.sh 2>/dev/null || true
 	/etc/init.d/rpcd reload 2>/dev/null || true
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
@@ -34,7 +41,33 @@ endef
 define Package/$(PKG_NAME)/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	if [ -d /tmp/luci-runner ]; then
+	if [ -L /tmp/luci-runner ]; then
+		echo "luci-app-runner: warning: /tmp/luci-runner is a symlink, refusing to touch" >&2
+	elif [ -d /tmp/luci-runner ]; then
+		# Shutdown barrier: block new tasks, uploads, and downloads via .reserve.lock + .uninstalling
+		_pr_pstart="0"
+		[ -r "/proc/$$$$/stat" ] && _pr_pstart=$$(awk -F')' '{print $$NF}' "/proc/$$$$/stat" 2>/dev/null | awk '{print $$20}' || echo "0")
+		_pr_nonce=$$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || date +%s)
+		_pr_owner="$$$$:$${_pr_pstart:-0}:$${_pr_nonce}"
+		_pr_rlock="/tmp/luci-runner/.reserve.lock"
+		_pr_locked=0
+		_pr_tries=0
+		while [ "$$_pr_tries" -lt 30 ]; do
+			if mkdir "$$_pr_rlock" 2>/dev/null; then
+				if printf '%s\n' "$$_pr_owner" > "$$_pr_rlock/owner.tmp" 2>/dev/null && mv "$$_pr_rlock/owner.tmp" "$$_pr_rlock/owner" 2>/dev/null && [ "$$(cat "$$_pr_rlock/owner" 2>/dev/null)" = "$$_pr_owner" ]; then
+					_pr_locked=1
+					break
+				fi
+				rm -rf "$$_pr_rlock" 2>/dev/null || true
+				break
+			fi
+			sleep 1 2>/dev/null || true
+			_pr_tries=$$((_pr_tries + 10))
+		done
+		printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null || rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null
+		if [ "$$_pr_locked" -eq 1 ]; then
+			[ "$$(cat "$$_pr_rlock/owner" 2>/dev/null)" = "$$_pr_owner" ] && rm -rf "$$_pr_rlock" 2>/dev/null || true
+		fi
 		# Returns: 0 = verified alive, 1 = definitely dead, 2 = unknown/unverified
 		is_verified_task_alive() {
 			_pid="$$1"
@@ -95,7 +128,7 @@ define Package/$(PKG_NAME)/prerm
 
 		validate_prerm_fields() {
 			case "$$1" in
-				starting|queued|running|success|failed|terminated) ;;
+				starting|queued|running|cancelling|success|failed|terminated) ;;
 				*) return 1 ;;
 			esac
 			case "$$2" in ''|*[!0-9]*) return 1 ;; esac
@@ -337,9 +370,10 @@ define Package/$(PKG_NAME)/prerm
 			done
 		fi
 
-		if [ "$$still_alive" -eq 0 ] && [ "$$unknown_state" -eq 0 ]; then
+		if [ "$$still_alive" -eq 0 ] && [ "$$unknown_state" -eq 0 ] && [ ! -L /tmp/luci-runner ]; then
 			rm -rf /tmp/luci-runner 2>/dev/null || true
 		else
+			rm -f /tmp/luci-runner/.uninstalling 2>/dev/null || true
 			echo "luci-app-runner: warning: preserving /tmp/luci-runner (still_alive=$$still_alive, unknown_state=$$unknown_state)" >&2
 		fi
 	fi

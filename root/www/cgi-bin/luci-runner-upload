@@ -127,15 +127,25 @@ function verify_luci_acl(sid) {
 	return res && res.access === true;
 }
 
+function is_safe_dir(path) {
+	let st = fs.lstat(path);
+	return st && st.type == 'directory';
+}
+
 function get_tmp_free_kb() {
+	if (!is_safe_dir(RUNNER_ROOT) || !is_safe_dir(UPLOADS_DIR))
+		return -1;
 	let p = fs.popen("df -k '" + replace(UPLOADS_DIR, "'", "'\\''") + "' 2>/dev/null", 'r');
-	if (!p) return 0;
+	if (!p) return -1;
 	let out = p.read('all');
-	p.close();
+	let rc = p.close();
+	if (rc != 0) return -1;
 	let lines = split(trim(out || ''), '\n');
-	if (length(lines) < 2) return 0;
+	if (length(lines) < 2) return -1;
 	let cols = split(trim(lines[1]), /\s+/);
-	return int(cols[3] || 0);
+	if (length(cols) < 4 || !match(cols[3], /^[0-9]+$/))
+		return -1;
+	return int(cols[3]);
 }
 
 if (getenv('REQUEST_METHOD') != 'POST')
@@ -162,8 +172,14 @@ let chunk_index = int(chunk_str);
 let udir = UPLOADS_DIR + '/' + upload_id;
 let lock_dir = udir + '/.upload.lock';
 
-if (!fs.stat(udir))
-	send_json('404 Not Found', { ok: false, error: '上传会话不存在或已过期。' });
+if (!is_safe_dir(RUNNER_ROOT) || !is_safe_dir(UPLOADS_DIR))
+	send_json('500 Internal Server Error', { ok: false, error: '运行目录异常或存在非法符号链接。' });
+
+if (fs.lstat(RUNNER_ROOT + '/.uninstalling'))
+	send_json('503 Service Unavailable', { ok: false, error: '系统正在卸载中，已拒绝新上传。' });
+
+if (!is_safe_dir(udir))
+	send_json('404 Not Found', { ok: false, error: '上传会话不存在、已过期或目录异常。' });
 
 let my_pid = int(getenv('PPID') ? fs.readfile('/proc/self/stat') ? split(fs.readfile('/proc/self/stat'), ' ')[0] : 0 : 0);
 // Obtain actual CGI pid via /proc/self
@@ -263,6 +279,9 @@ function finish(status_line, obj) {
 }
 
 try {
+	let mst = fs.lstat(udir + '/meta.json');
+	if (!mst || mst.type != 'file')
+		finish('404 Not Found', { ok: false, error: '上传会话元数据不存在或类型异常。' });
 	let meta_raw = fs.readfile(udir + '/meta.json');
 	if (!meta_raw)
 		finish('404 Not Found', { ok: false, error: '上传会话不存在或已过期。' });
@@ -301,8 +320,11 @@ try {
 		finish('400 Bad Request', { ok: false, error: sprintf('分块大小不符合规范：预期 %d 字节，实际 %d 字节。', expected_chunk_size, content_len) });
 
 	let free_kb = get_tmp_free_kb();
-	if (free_kb > 0 && free_kb < MIN_FREE_KB)
-		finish('507 Insufficient Storage', { ok: false, error: sprintf('临时空间不足（剩余 %d KB）。', free_kb) });
+	let need_kb = int((content_len + 1023) / 1024);
+	if (free_kb < 0)
+		finish('500 Internal Server Error', { ok: false, error: '无法确认 /tmp 可用空间，为安全起见已拒绝上传。' });
+	if (free_kb < MIN_FREE_KB + need_kb)
+		finish('507 Insufficient Storage', { ok: false, error: sprintf('临时空间不足（剩余 %d KB，至少需要 %d KB）。', free_kb, MIN_FREE_KB + need_kb) });
 
 	let cumulative_bytes = 0;
 	let expected_index = 0;

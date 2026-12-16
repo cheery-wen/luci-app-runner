@@ -105,6 +105,23 @@
 	color: #fff;
 }
 
+.runner-progress-bar.runner-progress-indeterminate {
+	width: 100% !important;
+	background: linear-gradient(90deg, #007bff 25%, #66b2ff 50%, #007bff 75%);
+	background-size: 200% 100%;
+	animation: runner-indeterminate 1.4s linear infinite;
+}
+
+@keyframes runner-indeterminate {
+	0% { background-position: 200% 0; }
+	100% { background-position: -200% 0; }
+}
+
+.runner-badge-cancelling {
+	background: #fd7e14;
+	color: #fff;
+}
+
 .runner-badge-terminated {
 	background: #6c757d;
 	color: #fff;
