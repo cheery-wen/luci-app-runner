@@ -76,7 +76,9 @@ define Package/$(PKG_NAME)/prerm
 			   printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && \
 			   chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && \
 			   mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null && \
-			   [ -f /tmp/luci-runner/.uninstalling ] && [ ! -L /tmp/luci-runner/.uninstalling ]; then
+			   [ -f /tmp/luci-runner/.uninstalling ] && [ ! -L /tmp/luci-runner/.uninstalling ] && \
+			   [ "$$(cat /tmp/luci-runner/.uninstalling 2>/dev/null)" = "$$_pr_owner" ] && \
+			   [ "$$(ls -ld /tmp/luci-runner/.uninstalling 2>/dev/null | awk '{print substr($$1,1,10)}')" = "-rw-------" ]; then
 				_pr_barrier_ok=1
 			else
 				rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null || true

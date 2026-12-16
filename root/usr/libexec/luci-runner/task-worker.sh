@@ -511,7 +511,7 @@ on_term() {
 	TERMINATED=1
 	trap - EXIT TERM INT
 	log_line "[Runner] 收到终止信号，任务已取消。" || true
-	write_meta_locked "terminated" 143 "$START_TS" "$(date +%s)" "任务已被用户终止" 1 || true
+	write_meta_locked "terminated" "$_ot_rc" "$START_TS" "$(date +%s)" "任务已被用户终止" 1 || true
 	release_meta_lock
 	release_install_lock
 	safe_remove_work_dir || true

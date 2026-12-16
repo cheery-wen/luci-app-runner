@@ -1383,7 +1383,7 @@ with tempfile.TemporaryDirectory() as rw_dir:
     assert r_rw3.returncode != 0 and not rawf.exists(), "task-worker.sh did not reject dangling .uninstalling symlink or clean .raw_url!"
     (rr / ".uninstalling").unlink()
 
-    # Test deterministic mid-download SIGTERM .raw_url cleanup
+    # Test deterministic mid-download SIGTERM & SIGINT handling (exit_code, status, log, lock, work_dir, .raw_url)
     (rr / "bin_curl").mkdir()
     curl_wrap = rr / "bin_curl" / "curl"
     curl_wrap.write_text(
@@ -1394,30 +1394,47 @@ with tempfile.TemporaryDirectory() as rw_dir:
         encoding="utf-8",
     )
     curl_wrap.chmod(0o755)
-    rawf.write_text("https://93.184.216.34/pkg.apk?token=secret123\n", encoding="utf-8")
-    (rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
-        "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "starting",
-        "cancel_requested": False, "target_name": "pkg.apk", "target_file": "",
-        "upload_id": "1111222233334444", "url": "https://93.184.216.34/pkg.apk?[REDACTED]",
-        "created_ts": int(time.time())
-    }), encoding="utf-8")
-    tw_proc = subprocess.Popen(
-        ["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
-        env={**os.environ, "RUNNER_ROOT": str(rr), "PATH": f"{rr / 'bin_curl'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True,
-    )
-    dl_deadline = time.time() + 5.0
-    while not (rr / ".curl_started").exists():
-        if tw_proc.poll() is not None or time.time() > dl_deadline:
-            raise AssertionError(f"task-worker.sh did not reach curl wrapper; rc={tw_proc.poll()}")
-        time.sleep(0.02)
-    os.killpg(tw_proc.pid, signal.SIGTERM)
-    (rr / ".curl_signal_sent").write_text("1", encoding="utf-8")
-    tw_proc.wait(timeout=5)
-    assert tw_proc.returncode != 0 and not rawf.exists(), ".raw_url not cleaned on mid-download SIGTERM!"
-    meta_after = json.loads((rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").read_text(encoding="utf-8"))
-    assert meta_after.get("url") == "https://93.184.216.34/pkg.apk?token=***" and meta_after.get("status") == "terminated", f"Unexpected meta_after: {meta_after}"
+    for sig_obj, exp_rc in [(signal.SIGTERM, 143), (signal.SIGINT, 130)]:
+        for marker in [rr / ".curl_started", rr / ".curl_signal_sent"]:
+            if marker.exists():
+                marker.unlink()
+        tdir = rr / "tasks" / "aaaa1111bbbb2222"
+        wdir = rr / "work" / "aaaa1111bbbb2222"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "tmp_part").write_text("temp", encoding="utf-8")
+        if (tdir / "output.log").exists():
+            (tdir / "output.log").unlink()
+        rawf.write_text("https://93.184.216.34/pkg.apk?token=secret123\n", encoding="utf-8")
+        (tdir / "meta.json").write_text(json.dumps({
+            "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "starting",
+            "cancel_requested": False, "target_name": "pkg.apk", "target_file": "",
+            "upload_id": "1111222233334444", "url": "https://93.184.216.34/pkg.apk?[REDACTED]",
+            "created_ts": int(time.time())
+        }), encoding="utf-8")
+        tw_proc = subprocess.Popen(
+            ["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
+            env={**os.environ, "RUNNER_ROOT": str(rr), "PATH": f"{rr / 'bin_curl'}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        dl_deadline = time.time() + 5.0
+        while not (rr / ".curl_started").exists():
+            if tw_proc.poll() is not None or time.time() > dl_deadline:
+                raise AssertionError(f"task-worker.sh did not reach curl wrapper on {sig_obj.name}; rc={tw_proc.poll()}")
+            time.sleep(0.02)
+        os.killpg(tw_proc.pid, sig_obj)
+        (rr / ".curl_signal_sent").write_text("1", encoding="utf-8")
+        tw_proc.wait(timeout=5)
+        assert tw_proc.returncode == exp_rc, f"Expected exit {exp_rc} on {sig_obj.name}, got {tw_proc.returncode}"
+        assert not rawf.exists(), f".raw_url not cleaned on mid-download {sig_obj.name}!"
+        assert not (tdir / ".meta.lock").exists(), f".meta.lock left behind on {sig_obj.name}!"
+        log_txt = (tdir / "output.log").read_text(encoding="utf-8")
+        assert (not wdir.exists()) or ("工作目录仍被进程引用或状态未知，已保留交由后续清理" in log_txt), f"safe_remove_work_dir did not run or failed unexpectedly on {sig_obj.name}: {log_txt}"
+        assert "收到终止信号，任务已取消" in log_txt, f"Missing termination log on {sig_obj.name}: {log_txt}"
+        meta_after = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_after.get("url") == "https://93.184.216.34/pkg.apk?token=***", f"Unexpected url in meta.json: {meta_after}"
+        assert meta_after.get("status") == "terminated", f"Unexpected status on {sig_obj.name}: {meta_after}"
+        assert meta_after.get("exit_code") == exp_rc, f"Expected meta exit_code {exp_rc} on {sig_obj.name}, got {meta_after}"
 print("   OK: task-worker.sh .raw_url cleanup passed")
 
 print("59. Verifying Makefile prerm wait count, luci.runner cancel diagnostics & cleanup.sh ShellCheck fixes...")
@@ -1439,6 +1456,8 @@ assert "fs.stat(udir)" not in rp_f
 assert rp_f.count("is_safe_real_dir(udir)") >= 8
 tw_f = (BASE / "root/usr/libexec/luci-runner/task-worker.sh").read_text(encoding="utf-8")
 assert '[ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]' in tw_f
+assert 'write_meta_locked "terminated" "$_ot_rc"' in tw_f
+assert 'cat /tmp/luci-runner/.uninstalling 2>/dev/null' in mk_f and '-rw-------' in mk_f
 print("   OK: Makefile prerm, luci.runner diagnostics & cleanup.sh ShellCheck fixes verified")
 
 print("ALL TESTS PASSED")
