@@ -1,0 +1,8 @@
+*.apk
+*.ipk
+*.log
+.DS_Store
+tmp/
+dist/
+build/
+sdk/
