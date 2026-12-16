@@ -1235,4 +1235,122 @@ css_txt = (BASE / "htdocs/luci-static/resources/runner/runner.css").read_text(en
 assert "runner-progress-indeterminate" in css_txt and "runner-badge-cancelling" in css_txt
 print("   OK: all cross-file checks verified")
 
+
+print("55. Testing cleanup.sh INT/TERM signal handling (stop cleanup, release lock & temp files)...")
+with tempfile.TemporaryDirectory() as sig_dir:
+    sr = Path(sig_dir)
+    (sr / "tasks").mkdir()
+    (sr / "uploads").mkdir()
+    (sr / "work").mkdir()
+    # Create an expired upload that cleanup.sh would normally remove, but wrapper bin/sleep slows down lock/scan or we send TERM
+    (sr / "bin_slow").mkdir()
+    # Use a slow awk wrapper or just run cleanup.sh and send TERM during execution
+    # Create 200 expired uploads so cleanup takes >0.3s, send TERM, verify lock & temp cleaned
+    old_ts = int(time.time()) - 999999
+    for idx in range(120):
+        ud = sr / "uploads" / f"{idx:016x}"
+        ud.mkdir()
+        (ud / "meta.json").write_text(json.dumps({"upload_id": f"{idx:016x}", "status": "ready", "created_ts": old_ts}), encoding="utf-8")
+    mp55 = make_mock_proc(sr / "_mp55")
+    tmp_sub = sr / "tmp"
+    tmp_sub.mkdir()
+    proc = subprocess.Popen(
+        ["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
+        env={**os.environ, "RUNNER_ROOT": str(sr), "RUNNER_PROC_DIR": str(mp55), "TMPDIR": str(tmp_sub)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    time.sleep(0.05)
+    proc.terminate()
+    proc.wait(timeout=5)
+    assert not (sr / ".reserve.lock").exists(), "cleanup.sh did not release .reserve.lock on TERM!"
+    leftover_tmp = list(tmp_sub.glob("runner_cleanup.*"))
+    assert not leftover_tmp, f"cleanup.sh left temp files on TERM: {leftover_tmp}"
+print("   OK: cleanup.sh INT/TERM signal handling passed")
+
+print("56. Testing cleanup.sh & RPC cleanup .uninstalling barrier...")
+with tempfile.TemporaryDirectory() as un_dir:
+    ur = Path(un_dir)
+    (ur / "tasks").mkdir()
+    (ur / "uploads").mkdir()
+    (ur / "work").mkdir()
+    (ur / ".uninstalling").write_text("999:1:abc\n", encoding="utf-8")
+    r_ub = run(["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
+               env={**os.environ, "RUNNER_ROOT": str(ur)}, check=False)
+    assert r_ub.returncode != 0
+    res_ub = json.loads(r_ub.stdout)
+    assert res_ub["ok"] is False
+    cl_txt = (BASE / "root/usr/libexec/luci-runner/cleanup.sh").read_text(encoding="utf-8")
+    assert cl_txt.count('.uninstalling') >= 2, "cleanup.sh must check .uninstalling both before and after acquiring lock!"
+    rp_txt = (BASE / "root/usr/libexec/rpcd/luci.runner").read_text(encoding="utf-8")
+    cl_rpc_sec = rp_txt.split("\tcleanup: function()")[1][:300]
+    assert "check_not_uninstalling();" in cl_rpc_sec
+print("   OK: cleanup.sh & RPC cleanup .uninstalling barrier passed")
+
+print("57. Testing cleanup.sh safe_remove_work_dir() symlink rejection before lock/delete...")
+with tempfile.TemporaryDirectory() as sym_dir:
+    sy = Path(sym_dir)
+    (sy / "tasks").mkdir()
+    (sy / "uploads").mkdir()
+    (sy / "work").mkdir()
+    outside = sy / "outside_target"
+    outside.mkdir()
+    (outside / "important.txt").write_text("keep_me", encoding="utf-8")
+    wlink = sy / "work" / "aaaa1111bbbb2222"
+    os.symlink(str(outside), wlink)
+    old_t57 = int(time.time()) - 600
+    os.utime(wlink, (old_t57, old_t57), follow_symlinks=False)
+    mp57 = make_mock_proc(sy / "_mp57")
+    r_sy = run(["sh", str(BASE / "root/usr/libexec/luci-runner/cleanup.sh")],
+               env={**os.environ, "RUNNER_ROOT": str(sy), "RUNNER_PROC_DIR": str(mp57)})
+    res_sy = json.loads(r_sy.stdout)
+    assert (outside / "important.txt").exists(), "Symlink target file was deleted!"
+    assert not (outside / ".worker.lock").exists(), ".worker.lock was created inside symlink target!"
+    assert any(a["type"] == "work_symlink_rejected" for a in res_sy["anomalies"]), f"Expected work_symlink_rejected: {res_sy}"
+print("   OK: safe_remove_work_dir() symlink rejection passed")
+
+print("58. Testing task-worker.sh .raw_url cleanup on cancel, .uninstalling & TERM...")
+with tempfile.TemporaryDirectory() as rw_dir:
+    rr = Path(rw_dir)
+    (rr / "tasks" / "aaaa1111bbbb2222").mkdir(parents=True)
+    (rr / "uploads").mkdir()
+    (rr / "work").mkdir()
+    rawf = rr / "tasks" / "aaaa1111bbbb2222" / ".raw_url"
+    rawf.write_text("https://example.com/pkg.apk?token=secret123\n", encoding="utf-8")
+    (rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
+        "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "terminated",
+        "cancel_requested": True, "target_name": "pkg.apk", "target_file": "",
+        "upload_id": "1111222233334444", "url": "https://example.com/pkg.apk?[REDACTED]",
+        "created_ts": int(time.time())
+    }), encoding="utf-8")
+    r_rw1 = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
+                env={**os.environ, "RUNNER_ROOT": str(rr)}, check=False)
+    assert r_rw1.returncode == 143 and not rawf.exists(), ".raw_url not cleaned on pre-start cancel!"
+
+    rawf.write_text("https://example.com/pkg.apk?token=secret123\n", encoding="utf-8")
+    (rr / "tasks" / "aaaa1111bbbb2222" / "meta.json").write_text(json.dumps({
+        "task_id": "aaaa1111bbbb2222", "action": "download_url", "status": "starting",
+        "cancel_requested": False, "target_name": "pkg.apk", "target_file": "",
+        "upload_id": "1111222233334444", "url": "https://example.com/pkg.apk?[REDACTED]",
+        "created_ts": int(time.time())
+    }), encoding="utf-8")
+    (rr / ".uninstalling").write_text("123:1:abc\n", encoding="utf-8")
+    r_rw2 = run(["sh", str(BASE / "root/usr/libexec/luci-runner/task-worker.sh"), "aaaa1111bbbb2222"],
+                env={**os.environ, "RUNNER_ROOT": str(rr)}, check=False)
+    assert r_rw2.returncode != 0 and not rawf.exists(), ".raw_url not cleaned on .uninstalling abort!"
+print("   OK: task-worker.sh .raw_url cleanup passed")
+
+print("59. Verifying Makefile prerm wait count, luci.runner cancel diagnostics & cleanup.sh ShellCheck fixes...")
+mk_f = (BASE / "Makefile").read_text(encoding="utf-8")
+assert "_pr_tries=$$((_pr_tries + 1))" in mk_f
+assert "_pr_tries=$$((_pr_tries + 10))" not in mk_f
+assert 'if [ "$$_pr_locked" -ne 1 ]; then' in mk_f
+rp_f = (BASE / "root/usr/libexec/rpcd/luci.runner").read_text(encoding="utf-8")
+assert "function diagnose_task_group(meta)" in rp_f
+assert "leader_dead_children_alive" in rp_f
+cl_f = (BASE / "root/usr/libexec/luci-runner/cleanup.sh").read_text(encoding="utf-8")
+assert "set -- $owner_str" not in cl_f
+assert '${_dm#${_pdir}/.delmeta.}' not in cl_f
+assert '${_dm#"${_pdir}/.delmeta."}' in cl_f
+print("   OK: Makefile prerm, luci.runner diagnostics & cleanup.sh ShellCheck fixes verified")
+
 print("ALL TESTS PASSED")

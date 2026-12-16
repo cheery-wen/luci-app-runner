@@ -52,7 +52,8 @@ define Package/$(PKG_NAME)/prerm
 		_pr_rlock="/tmp/luci-runner/.reserve.lock"
 		_pr_locked=0
 		_pr_tries=0
-		while [ "$$_pr_tries" -lt 30 ]; do
+		_pr_max_wait="$${RUNNER_PRERM_LOCK_WAIT:-30}"
+		while [ "$$_pr_tries" -lt "$$_pr_max_wait" ]; do
 			if mkdir "$$_pr_rlock" 2>/dev/null; then
 				if printf '%s\n' "$$_pr_owner" > "$$_pr_rlock/owner.tmp" 2>/dev/null && mv "$$_pr_rlock/owner.tmp" "$$_pr_rlock/owner" 2>/dev/null && [ "$$(cat "$$_pr_rlock/owner" 2>/dev/null)" = "$$_pr_owner" ]; then
 					_pr_locked=1
@@ -62,12 +63,16 @@ define Package/$(PKG_NAME)/prerm
 				break
 			fi
 			sleep 1 2>/dev/null || true
-			_pr_tries=$$((_pr_tries + 10))
+			_pr_tries=$$((_pr_tries + 1))
 		done
-		printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null || rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null
-		if [ "$$_pr_locked" -eq 1 ]; then
+		unknown_state=0
+		still_alive=0
+		if [ "$$_pr_locked" -ne 1 ]; then
+			unknown_state=1
+			echo "luci-app-runner: error: failed to acquire .reserve.lock during prerm; aborting destructive uninstall cleanup and preserving /tmp/luci-runner" >&2
+		else
+			printf '%s\n' "$$_pr_owner" > /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && chmod 0600 /tmp/luci-runner/.uninstalling.tmp 2>/dev/null && mv /tmp/luci-runner/.uninstalling.tmp /tmp/luci-runner/.uninstalling 2>/dev/null || rm -f /tmp/luci-runner/.uninstalling.tmp 2>/dev/null
 			[ "$$(cat "$$_pr_rlock/owner" 2>/dev/null)" = "$$_pr_owner" ] && rm -rf "$$_pr_rlock" 2>/dev/null || true
-		fi
 		# Returns: 0 = verified alive, 1 = definitely dead, 2 = unknown/unverified
 		is_verified_task_alive() {
 			_pid="$$1"
@@ -142,9 +147,6 @@ define Package/$(PKG_NAME)/prerm
 			fi
 			return 0
 		}
-
-		unknown_state=0
-		still_alive=0
 
 		if [ -d /tmp/luci-runner/tasks ]; then
 			# 1. Signal verified active or still-running task process groups to terminate
@@ -370,6 +372,7 @@ define Package/$(PKG_NAME)/prerm
 			done
 		fi
 
+		fi
 		if [ "$$still_alive" -eq 0 ] && [ "$$unknown_state" -eq 0 ] && [ ! -L /tmp/luci-runner ]; then
 			rm -rf /tmp/luci-runner 2>/dev/null || true
 		else

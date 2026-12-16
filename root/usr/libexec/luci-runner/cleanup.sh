@@ -44,14 +44,13 @@ is_owner_alive() {
 	owner_str="$1"
 	# Strictly require 3-field PID:proc_start:nonce; conservative (alive) on any malformed/missing owner
 	[ -n "$owner_str" ] || return 0
-	OLD_IFS="$IFS"
-	IFS=':'
-	set -- $owner_str
-	IFS="$OLD_IFS"
-	[ $# -eq 3 ] || return 0
-	opid="${1:-}"
-	ostart="${2:-}"
-	ononce="${3:-}"
+	opid="${owner_str%%:*}"
+	_ioa_rest="${owner_str#*:}"
+	[ "$_ioa_rest" != "$owner_str" ] || return 0
+	ostart="${_ioa_rest%%:*}"
+	ononce="${_ioa_rest#*:}"
+	[ "$ononce" != "$_ioa_rest" ] || return 0
+	case "$ononce" in *:*) return 0 ;; esac
 	case "$opid" in ''|*[!0-9]*) return 0 ;; esac
 	[ "$opid" -gt 1 ] 2>/dev/null || return 0
 	case "$ostart" in ''|0|*[!0-9]*) return 0 ;; esac
@@ -64,7 +63,9 @@ is_owner_alive() {
 		return 1
 	fi
 	cur_start=$(get_proc_start "$opid")
-	[ -n "$cur_start" ] && [ "$cur_start" != "0" ] || return 0
+	if [ -z "$cur_start" ] || [ "$cur_start" = "0" ]; then
+		return 0
+	fi
 	[ "$cur_start" = "$ostart" ] || return 1
 	return 0
 }
@@ -78,6 +79,9 @@ acquire_dir_lock() {
 			if printf '%s\n' "$MY_OWNER" > "$ldir/owner.tmp" 2>/dev/null && \
 			   mv "$ldir/owner.tmp" "$ldir/owner" 2>/dev/null && \
 			   [ "$(cat "$ldir/owner" 2>/dev/null)" = "$MY_OWNER" ]; then
+				if [ "$ldir" != "$CLEANUP_LOCK_DIR" ]; then
+					CURRENT_ITEM_LOCK="$ldir"
+				fi
 				return 0
 			fi
 			rm -rf "$ldir"
@@ -118,6 +122,7 @@ acquire_dir_lock() {
 	return 1
 }
 
+CURRENT_ITEM_LOCK=""
 release_dir_lock() {
 	_rldir="$1"
 	if [ -f "$_rldir/owner" ]; then
@@ -126,8 +131,19 @@ release_dir_lock() {
 			rm -rf "$_rldir"
 		fi
 	fi
+	if [ "$CURRENT_ITEM_LOCK" = "$_rldir" ]; then
+		CURRENT_ITEM_LOCK=""
+	fi
 }
 
+if [ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]; then
+	printf '{"ok":false,"error":"系统正在卸载中，已拒绝启动清理。"}\n'
+	exit 1
+fi
+if [ -L "$RUNNER_ROOT" ] || { [ -e "$RUNNER_ROOT" ] && [ ! -d "$RUNNER_ROOT" ]; }; then
+	printf '{"ok":false,"error":"运行目录异常或为符号链接，已拒绝清理。"}\n'
+	exit 1
+fi
 mkdir -p "$RUNNER_ROOT" 2>/dev/null || true
 if ! acquire_dir_lock "$CLEANUP_LOCK_DIR" 40; then
 	printf '{"ok":false,"error":"清理任务正在进行中或无法获取清理锁。"}\n'
@@ -135,13 +151,30 @@ if ! acquire_dir_lock "$CLEANUP_LOCK_DIR" 40; then
 fi
 
 FINISHED_INDEX=$(mktemp "${TMPDIR:-/tmp}/runner_cleanup.XXXXXX" 2>/dev/null || echo "${TMPDIR:-/tmp}/runner_cleanup.$$")
-release_all() {
+cleanup_on_exit() {
 	rm -f "$FINISHED_INDEX" "${FINISHED_INDEX}.sorted"
-	if [ -f "$CLEANUP_LOCK_DIR/owner" ] && [ "$(cat "$CLEANUP_LOCK_DIR/owner" 2>/dev/null)" = "$MY_OWNER" ]; then
+	if [ -n "${CURRENT_ITEM_LOCK:-}" ]; then
+		release_dir_lock "$CURRENT_ITEM_LOCK"
+		CURRENT_ITEM_LOCK=""
+	fi
+	if [ -f "$CLEANUP_LOCK_DIR/owner" ] && [ "$(cat "$CLEANUP_LOCK_DIR/owner" 2>/dev/null || true)" = "$MY_OWNER" ]; then
 		rm -rf "$CLEANUP_LOCK_DIR"
 	fi
 }
-trap release_all EXIT INT TERM
+on_signal() {
+	_sig_rc="${1:-143}"
+	trap - EXIT INT TERM
+	cleanup_on_exit
+	exit "$_sig_rc"
+}
+trap cleanup_on_exit EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+if [ -e "$RUNNER_ROOT/.uninstalling" ] || [ -L "$RUNNER_ROOT/.uninstalling" ]; then
+	printf '{"ok":false,"error":"系统正在卸载中，已中止清理。"}\n'
+	exit 1
+fi
 
 _iu_match_path() {
 	_imp_p="$1"
@@ -163,7 +196,7 @@ is_dir_in_use_proc() {
 	_iu_raw="$1"
 	_iu_proc="${RUNNER_PROC_DIR:-/proc}"
 	[ -n "$_iu_raw" ] || return 2
-	[ -d "$_iu_proc" ] && [ -r "$_iu_proc/self/stat" ] && [ -r "$_iu_proc/self/fd" ] || return 2
+	if [ ! -d "$_iu_proc" ] || [ ! -r "$_iu_proc/self/stat" ] || [ ! -r "$_iu_proc/self/fd" ]; then return 2; fi
 
 	_iu_norm=$(readlink -f "$_iu_raw" 2>/dev/null || true)
 	[ -n "$_iu_norm" ] || return 2
@@ -226,7 +259,31 @@ safe_remove_work_dir() {
 	_srw_wdir="$1"
 	_srw_tid="$2"
 	[ -n "$_srw_wdir" ] || return 0
+	if [ -L "$_srw_wdir" ]; then
+		record_anomaly "$_srw_tid" "work_symlink_rejected" "preserved"
+		return 1
+	fi
 	[ -d "$_srw_wdir" ] || return 0
+	if [ -L "$RUNNER_ROOT" ] || [ ! -d "$RUNNER_ROOT" ] || [ -L "$RUNNER_ROOT/work" ] || [ ! -d "$RUNNER_ROOT/work" ]; then
+		record_anomaly "$_srw_tid" "work_unsafe_root" "preserved"
+		return 1
+	fi
+	_srw_wbase=$(readlink -f "$RUNNER_ROOT/work" 2>/dev/null || true)
+	_srw_wcan=$(readlink -f "$_srw_wdir" 2>/dev/null || true)
+	if [ -z "$_srw_wbase" ] || [ -z "$_srw_wcan" ]; then
+		record_anomaly "$_srw_tid" "work_proc_check_unknown" "preserved"
+		return 1
+	fi
+	case "$_srw_wcan" in
+		"${_srw_wbase}/"*) ;;
+		*)
+			record_anomaly "$_srw_tid" "work_unsafe_path" "preserved"
+			return 1 ;;
+	esac
+	if [ -L "$_srw_wdir/.worker.lock" ]; then
+		record_anomaly "$_srw_tid" "work_symlink_rejected" "preserved"
+		return 1
+	fi
 	if [ -f "$_srw_wdir/.worker.lock/owner" ]; then
 		_srw_wow=$(cat "$_srw_wdir/.worker.lock/owner" 2>/dev/null || true)
 		if is_owner_alive "$_srw_wow"; then
@@ -260,7 +317,7 @@ safe_remove_work_dir() {
 
 is_pg_alive() {
 	_pg="$1"
-	[ -n "$_pg" ] && [ "$_pg" -gt 1 ] 2>/dev/null || return 1
+	if [ -z "$_pg" ] || ! [ "$_pg" -gt 1 ] 2>/dev/null; then return 1; fi
 	kill -0 "-$_pg" 2>/dev/null || return 1
 	if [ -d /proc ]; then
 		_found_live=0
@@ -275,7 +332,7 @@ is_pg_alive() {
 				break
 			fi
 		done
-		[ "$_found_live" -eq 1 ] && return 0 || return 1
+		if [ "$_found_live" -eq 1 ]; then return 0; else return 1; fi
 	fi
 	return 0
 }
@@ -283,7 +340,7 @@ is_pg_alive() {
 is_pid_alive() {
 	_ipid="$1"
 	_ipstart="${2:-0}"
-	[ -n "$_ipid" ] && [ "$_ipid" -gt 1 ] 2>/dev/null || return 1
+	if [ -z "$_ipid" ] || ! [ "$_ipid" -gt 1 ] 2>/dev/null; then return 1; fi
 	kill -0 "$_ipid" 2>/dev/null || return 1
 	[ -r "/proc/$_ipid/stat" ] || return 0
 	_ipst=$(awk -F')' '{print $NF}' "/proc/$_ipid/stat" 2>/dev/null | awk '{print $1}')
@@ -292,7 +349,7 @@ is_pid_alive() {
 	fi
 	if [ -n "$_ipstart" ] && [ "$_ipstart" != "0" ]; then
 		_icur=$(get_proc_start "$_ipid")
-		[ -n "$_icur" ] && [ "$_icur" != "0" ] || return 0
+		if [ -z "$_icur" ] || [ "$_icur" = "0" ]; then return 0; fi
 		[ "$_icur" = "$_ipstart" ] || return 1
 	fi
 	return 0
@@ -337,7 +394,10 @@ is_deleting_in_use() {
 
 write_delmeta_status() {
 	_wdm_file="$1"; _wdm_id="$2"; _wdm_ow="$3"; _wdm_st="$4"; _wdm_tt="$5"; _wdm_tid="$6"; _wdm_wdir="$7"; _wdm_cts="$8"
-	printf '{"del_id":"%s","owner":"%s","status":"%s","target_type":"%s","target_id":"%s","work_dir":"%s","created_ts":%s,"updated_ts":%s}\n' 		"$_wdm_id" "$_wdm_ow" "$_wdm_st" "$_wdm_tt" "$_wdm_tid" "$_wdm_wdir" "$_wdm_cts" "$NOW_TS" > "${_wdm_file}.tmp" 2>/dev/null 		&& mv "${_wdm_file}.tmp" "$_wdm_file" 2>/dev/null || { rm -f "${_wdm_file}.tmp"; return 1; }
+	if ! printf '{"del_id":"%s","owner":"%s","status":"%s","target_type":"%s","target_id":"%s","work_dir":"%s","created_ts":%s,"updated_ts":%s}\n' "$_wdm_id" "$_wdm_ow" "$_wdm_st" "$_wdm_tt" "$_wdm_tid" "$_wdm_wdir" "$_wdm_cts" "$NOW_TS" > "${_wdm_file}.tmp" 2>/dev/null || ! mv "${_wdm_file}.tmp" "$_wdm_file" 2>/dev/null; then
+		rm -f "${_wdm_file}.tmp"
+		return 1
+	fi
 	return 0
 }
 
@@ -463,7 +523,7 @@ cleanup_orphan_delmeta() {
 	_pdir="$1"
 	for _dm in "$_pdir"/.delmeta..deleting.*; do
 		[ -f "$_dm" ] || continue
-		_dname="${_dm#${_pdir}/.delmeta.}"
+		_dname="${_dm#"${_pdir}/.delmeta."}"
 		[ -d "${_pdir}/${_dname}" ] && continue
 		if validate_meta_json "$_dm" 2>/dev/null && grep -q '"del_id"' "$_dm" 2>/dev/null; then
 			_dstatus=$(read_field "$_dm" "status")
@@ -583,7 +643,7 @@ if [ -d "$RUNNER_ROOT/tasks" ]; then
 				if command -v ucode >/dev/null 2>&1; then
 					RUNNER_META="$meta" RUNNER_NOW="$NOW_TS" ucode -e "import * as fs from 'fs'; let mp = getenv('RUNNER_META'); let m = json(fs.readfile(mp)); m.status = 'failed'; m.end_ts = int(getenv('RUNNER_NOW')); m.message = '后台进程已异常退出或启动超时'; fs.writefile(mp + '.tmp', sprintf('%J\n', m)); fs.rename(mp + '.tmp', mp);" 2>/dev/null || true
 				else
-					sed "s/\"status\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"status\": \"failed\"/; s/\"end_ts\"[[:space:]]*:[[:space:]]*[0-9-]*/\"end_ts\": ${NOW_TS}/" "$meta" > "${meta}.tmp" 2>/dev/null && chmod 0600 "${meta}.tmp" && mv "${meta}.tmp" "$meta" || rm -f "${meta}.tmp"
+					if ! sed "s/\"status\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"status\": \"failed\"/; s/\"end_ts\"[[:space:]]*:[[:space:]]*[0-9-]*/\"end_ts\": ${NOW_TS}/" "$meta" > "${meta}.tmp" 2>/dev/null || ! chmod 0600 "${meta}.tmp" || ! mv "${meta}.tmp" "$meta"; then rm -f "${meta}.tmp"; fi
 				fi
 				release_dir_lock "$tdir/.meta.lock"
 				end_ts="$NOW_TS"
@@ -797,6 +857,8 @@ if [ -d "$RUNNER_ROOT/work" ]; then
 	done
 fi
 
+trap - EXIT INT TERM
+cleanup_on_exit
 printf '{"ok":true,"removed_tasks":%d,"removed_uploads":%d,"trimmed_logs":%d,"preserved_anomalies":%d,"anomalies":[%s]}\n' \
 	"$REMOVED_TASKS" "$REMOVED_UPLOADS" "$TRIMMED_LOGS" "$PRESERVED_ANOMALIES" "$ANOMALIES_JSON"
 exit 0

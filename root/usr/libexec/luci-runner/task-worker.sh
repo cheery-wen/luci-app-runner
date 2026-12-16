@@ -496,16 +496,31 @@ safe_remove_work_dir() {
 	return 0
 }
 
+cleanup_raw_url() {
+	if [ -n "${URL_RAW_FILE:-}" ]; then
+		rm -f "$URL_RAW_FILE" 2>/dev/null || true
+	fi
+}
+
+on_exit() {
+	cleanup_raw_url
+}
+
 on_term() {
+	_ot_rc="${1:-143}"
 	TERMINATED=1
+	trap - EXIT TERM INT
 	log_line "[Runner] 收到终止信号，任务已取消。" || true
 	write_meta_locked "terminated" 143 "$START_TS" "$(date +%s)" "任务已被用户终止" 1 || true
 	release_meta_lock
 	release_install_lock
 	safe_remove_work_dir || true
-	exit 143
+	cleanup_raw_url
+	exit "$_ot_rc"
 }
-trap on_term TERM INT
+trap on_exit EXIT
+trap 'on_term 143' TERM
+trap 'on_term 130' INT
 
 # Startup handshake
 if ! acquire_meta_lock; then
