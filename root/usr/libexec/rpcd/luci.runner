@@ -999,6 +999,7 @@ const METHODS = {
 			ok: true,
 			upload_id: upload_id,
 			token: token,
+			session_id: meta.session_id,
 			filename: info.name,
 			max_chunk_bytes: MAX_CHUNK_BYTES
 		});
