@@ -32,6 +32,15 @@ function is_safe_real_dir(path) {
 	return st && st.type == 'directory';
 }
 
+function respond(obj) {
+	printf('%J\n', obj);
+	exit(0);
+}
+
+function fail(msg, code) {
+	respond({ ok: false, error: msg, code: code || -1 });
+}
+
 function check_not_uninstalling() {
 	if (fs.lstat(RUNNER_ROOT + '/.uninstalling'))
 		fail('系统正在卸载中，已拒绝新操作。');
@@ -53,15 +62,6 @@ function ensure_dirs() {
 			fs.chmod(d, 0700);
 		}
 	}
-}
-
-function respond(obj) {
-	printf('%J\n', obj);
-	exit(0);
-}
-
-function fail(msg, code) {
-	respond({ ok: false, error: msg, code: code || -1 });
 }
 
 function is_valid_id(id) {
@@ -221,6 +221,12 @@ function is_owner_alive(owner_str) {
 	return true;
 }
 
+function release_lock(lock_dir) {
+	let ow = trim(fs.readfile(lock_dir + '/owner') || '');
+	if (ow == MY_OWNER)
+		system(['/bin/rm', '-rf', lock_dir]);
+}
+
 function acquire_lock(lock_dir) {
 	let rec_lock = lock_dir + '.recover.lock';
 	for (let i = 0; i < 60; i++) {
@@ -285,15 +291,9 @@ function acquire_lock(lock_dir) {
 				}
 			}
 		}
-		system(['/bin/sleep', '0.05']);
+		sleep(50);
 	}
 	return false;
-}
-
-function release_lock(lock_dir) {
-	let ow = trim(fs.readfile(lock_dir + '/owner') || '');
-	if (ow == MY_OWNER)
-		system(['/bin/rm', '-rf', lock_dir]);
 }
 
 function cmd_stdout(argv) {
@@ -401,6 +401,12 @@ function is_valid_upload_meta(m, expected_uid) {
 	return true;
 }
 
+function compute_sha256(path) {
+	let out = cmd_stdout(['sha256sum', path]);
+	let parts = split(out, /\s+/);
+	return parts[0] || '';
+}
+
 function validate_ready_upload_file(uid, umeta, verify_hash) {
 	if (!is_valid_upload_meta(umeta, uid) || umeta.status != 'ready')
 		return { ok: false, error: '目标文件不存在、尚未准备就绪或上传元数据无效。' };
@@ -428,62 +434,6 @@ function is_valid_task_meta(m) {
 	if (type(m.created_ts) != 'int' || m.created_ts <= 0 || m.created_ts > time() + 60) return false;
 	if (type(m.action) != 'string' || (!(m.action in ACTION_EXT_MAP) && m.action != 'download_url')) return false;
 	return true;
-}
-
-function get_quota_status() {
-	let root_stat = get_dir_bytes_checked(RUNNER_ROOT, 64);
-	let disk_bytes = root_stat.bytes;
-	let reliable = root_stat.reliable;
-	let pending_reserved = 0;
-	let udirs = fs.lsdir(UPLOADS_DIR) || [];
-	for (let uid in udirs) {
-		if (!is_valid_id(uid)) continue;
-		let udir = UPLOADS_DIR + '/' + uid;
-		if (!is_safe_real_dir(udir)) {
-			if (fs.lstat(udir)) reliable = false;
-			continue;
-		}
-		let m = read_json_file(udir + '/meta.json');
-		let ust = get_dir_bytes_checked(udir, 64);
-		if (!ust.reliable) reliable = false;
-		let cur_bytes = ust.bytes;
-		if (!is_valid_upload_meta(m, uid)) {
-			// Corrupted, missing, out-of-range, or contradictory upload metadata: reserve conservatively
-			let rem = MAX_UPLOAD_BYTES - cur_bytes;
-			if (rem > 0)
-				pending_reserved += rem;
-		} else if (m.status == 'uploading' && (time() - m.created_ts <= SESSION_TTL_SEC)) {
-			let rem = m.total_size - cur_bytes;
-			if (rem > 0)
-				pending_reserved += rem;
-		}
-	}
-	let tdirs = fs.lsdir(TASKS_DIR) || [];
-	for (let tid in tdirs) {
-		if (!is_valid_id(tid)) continue;
-		let m = reconcile_task(tid);
-		let wdir = WORK_DIR + '/' + tid;
-		let wst = get_dir_bytes_checked(wdir, 64);
-		if (!wst.reliable) reliable = false;
-		let wbytes = wst.bytes;
-		if (!is_valid_task_meta(m)) {
-			// Corrupted, missing, or semantically invalid task metadata: reserve conservatively
-			let rem = DEFAULT_DOWNLOAD_RESERVE - wbytes;
-			if (rem > 0)
-				pending_reserved += rem;
-		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling')) {
-			let ubytes = 0;
-			if (type(m.upload_id) == 'string' && is_valid_id(m.upload_id) && is_safe_real_dir(UPLOADS_DIR + '/' + m.upload_id)) {
-				let ust2 = get_dir_bytes_checked(UPLOADS_DIR + '/' + m.upload_id, 64);
-				if (!ust2.reliable) reliable = false;
-				ubytes = ust2.bytes;
-			}
-			let rem = DEFAULT_DOWNLOAD_RESERVE - wbytes - ubytes;
-			if (rem > 0)
-				pending_reserved += rem;
-		}
-	}
-	return { disk_bytes: disk_bytes, pending_reserved: pending_reserved, total_reserved: disk_bytes + pending_reserved, reliable: reliable };
 }
 
 function check_file_magic(path, ext) {
@@ -519,12 +469,6 @@ function check_file_magic(path, ext) {
 	}
 
 	return false;
-}
-
-function compute_sha256(path) {
-	let out = cmd_stdout(['sha256sum', path]);
-	let parts = split(out, /\s+/);
-	return parts[0] || '';
 }
 
 function verify_task_pid_state(meta) {
@@ -652,6 +596,62 @@ function reconcile_task(tid) {
 		}
 	}
 	return meta;
+}
+
+function get_quota_status() {
+	let root_stat = get_dir_bytes_checked(RUNNER_ROOT, 64);
+	let disk_bytes = root_stat.bytes;
+	let reliable = root_stat.reliable;
+	let pending_reserved = 0;
+	let udirs = fs.lsdir(UPLOADS_DIR) || [];
+	for (let uid in udirs) {
+		if (!is_valid_id(uid)) continue;
+		let udir = UPLOADS_DIR + '/' + uid;
+		if (!is_safe_real_dir(udir)) {
+			if (fs.lstat(udir)) reliable = false;
+			continue;
+		}
+		let m = read_json_file(udir + '/meta.json');
+		let ust = get_dir_bytes_checked(udir, 64);
+		if (!ust.reliable) reliable = false;
+		let cur_bytes = ust.bytes;
+		if (!is_valid_upload_meta(m, uid)) {
+			// Corrupted, missing, out-of-range, or contradictory upload metadata: reserve conservatively
+			let rem = MAX_UPLOAD_BYTES - cur_bytes;
+			if (rem > 0)
+				pending_reserved += rem;
+		} else if (m.status == 'uploading' && (time() - m.created_ts <= SESSION_TTL_SEC)) {
+			let rem = m.total_size - cur_bytes;
+			if (rem > 0)
+				pending_reserved += rem;
+		}
+	}
+	let tdirs = fs.lsdir(TASKS_DIR) || [];
+	for (let tid in tdirs) {
+		if (!is_valid_id(tid)) continue;
+		let m = reconcile_task(tid);
+		let wdir = WORK_DIR + '/' + tid;
+		let wst = get_dir_bytes_checked(wdir, 64);
+		if (!wst.reliable) reliable = false;
+		let wbytes = wst.bytes;
+		if (!is_valid_task_meta(m)) {
+			// Corrupted, missing, or semantically invalid task metadata: reserve conservatively
+			let rem = DEFAULT_DOWNLOAD_RESERVE - wbytes;
+			if (rem > 0)
+				pending_reserved += rem;
+		} else if (m.action == 'download_url' && (m.status == 'starting' || m.status == 'queued' || m.status == 'running' || m.status == 'cancelling')) {
+			let ubytes = 0;
+			if (type(m.upload_id) == 'string' && is_valid_id(m.upload_id) && is_safe_real_dir(UPLOADS_DIR + '/' + m.upload_id)) {
+				let ust2 = get_dir_bytes_checked(UPLOADS_DIR + '/' + m.upload_id, 64);
+				if (!ust2.reliable) reliable = false;
+				ubytes = ust2.bytes;
+			}
+			let rem = DEFAULT_DOWNLOAD_RESERVE - wbytes - ubytes;
+			if (rem > 0)
+				pending_reserved += rem;
+		}
+	}
+	return { disk_bytes: disk_bytes, pending_reserved: pending_reserved, total_reserved: disk_bytes + pending_reserved, reliable: reliable };
 }
 
 function is_upload_in_use(upload_id) {
@@ -1596,7 +1596,7 @@ const METHODS = {
 				system(['/bin/kill', '-TERM', sprintf('%d', meta.pid)]);
 
 			for (let w = 0; w < 4; w++) {
-				system(['/bin/sleep', '0.5']);
+				sleep(500);
 				if (verify_task_group_state(meta) == 'dead')
 					break;
 			}
@@ -1606,7 +1606,7 @@ const METHODS = {
 					system(['/bin/kill', '-KILL', sprintf('-%d', meta.pgid)]);
 				if (verify_task_pid_state(meta) == 'alive')
 					system(['/bin/kill', '-KILL', sprintf('%d', meta.pid)]);
-				system(['/bin/sleep', '0.5']);
+				sleep(500);
 			}
 		}
 
@@ -1726,7 +1726,11 @@ if (ARGV[0] == 'list') {
 	if (raw && length(trim(raw)) > 0) {
 		try { args = json(raw) || {}; } catch (e) { fail('请求 JSON 格式无效', -32700); }
 	}
-	METHODS[method](args);
+	try {
+		METHODS[method](args);
+	} catch (e) {
+		fail('RPC 执行异常：' + e);
+	}
 } else {
 	fail('Unsupported rpcd invocation');
 }
