@@ -439,8 +439,10 @@ resolve_redirect_url() {
 validate_downloaded_format() {
 	fpath="$1"
 	orig_name="${2:-$1}"
+	# shellcheck disable=SC2018,SC2019 # BusyBox tr may lack [:upper:]/[:lower:] classes
 	fname_lc=$(printf '%s' "$orig_name" | tr 'A-Z' 'a-z')
 
+	# shellcheck disable=SC2018,SC2019 # BusyBox tr may lack [:upper:]/[:lower:] classes
 	head_txt=$(head -c 256 "$fpath" 2>/dev/null | tr 'A-Z' 'a-z')
 	case "$head_txt" in
 		*"<!doctype html"*|*"<html"*|*"<head>"*)
