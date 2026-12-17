@@ -439,9 +439,9 @@ resolve_redirect_url() {
 validate_downloaded_format() {
 	fpath="$1"
 	orig_name="${2:-$1}"
-	fname_lc=$(printf '%s' "$orig_name" | tr '[:upper:]' '[:lower:]')
+	fname_lc=$(printf '%s' "$orig_name" | tr 'A-Z' 'a-z')
 
-	head_txt=$(head -c 256 "$fpath" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+	head_txt=$(head -c 256 "$fpath" 2>/dev/null | tr 'A-Z' 'a-z')
 	case "$head_txt" in
 		*"<!doctype html"*|*"<html"*|*"<head>"*)
 			log_err "下载内容为 HTML 页面（可能是服务器错误页或登录拦截页），已拒绝保存。"
