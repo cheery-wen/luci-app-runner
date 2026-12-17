@@ -438,7 +438,8 @@ resolve_redirect_url() {
 
 validate_downloaded_format() {
 	fpath="$1"
-	fname_lc=$(printf '%s' "$fpath" | tr 'A-F' 'a-f')
+	orig_name="${2:-$1}"
+	fname_lc=$(printf '%s' "$orig_name" | tr '[:upper:]' '[:lower:]')
 
 	head_txt=$(head -c 256 "$fpath" 2>/dev/null | tr '[:upper:]' '[:lower:]')
 	case "$head_txt" in
@@ -763,7 +764,7 @@ if [ "$FILE_SIZE" -gt "$MAX_FILESIZE" ]; then
 	exit 16
 fi
 
-validate_downloaded_format "$TMP_FILE" || exit 18
+validate_downloaded_format "$TMP_FILE" "$OUT_FILE" || exit 18
 
 if [ -n "$EXPECTED_SHA256" ]; then
 	ACTUAL_SHA256=$(sha256sum "$TMP_FILE" | awk '{print $1}')
