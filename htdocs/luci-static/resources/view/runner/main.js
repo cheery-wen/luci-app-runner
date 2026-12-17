@@ -787,7 +787,7 @@ return view.extend({
 					click: function() {
 						if (!confirmChk.checked) return;
 						ui.hideModal();
-						self.launchTask(item.upload_id, action, [], true, true);
+						self.launchTask(item.upload_id, action, [], true, true, item.filename);
 					}
 				}, '确认跳过签名安装');
 				confirmChk.addEventListener('change', function() {
@@ -810,21 +810,27 @@ return view.extend({
 					])
 				]);
 			} else {
-				this.launchTask(item.upload_id, action, [], true, false);
+				this.launchTask(item.upload_id, action, [], true, false, item.filename);
 			}
 		} else {
-			this.launchTask(item.upload_id, action, [], true, false);
+			this.launchTask(item.upload_id, action, [], true, false, item.filename);
 		}
 	},
 
-	launchTask: function(uploadId, action, scriptArgs, confirmed, allowUntrusted) {
+	launchTask: function(uploadId, action, scriptArgs, confirmed, allowUntrusted, targetFilename) {
 		var self = this;
 		if (this.isStartingTask) return;
 		this.isStartingTask = true;
+		var isSelfUpgrade = (action === 'install_apk' || action === 'install_ipk') &&
+			typeof targetFilename === 'string' &&
+			/^luci-app-runner[-_].*\.(apk|ipk)$/i.test(targetFilename);
 		callStartTask(uploadId, action, scriptArgs, confirmed, !!allowUntrusted).then(function(res) {
 			if (!res || !res.ok)
 				throw new Error((res && res.error) || '启动任务失败');
 			self.selectTask(res.task_id);
+			if (isSelfUpgrade) {
+				showNotice('已启动后台独立自升级任务，升级期间接口可能会短暂断开。请等待约 20～30 秒后手动刷新页面（升级日志位于 /tmp/luci-runner-selfupgrade.log）。', 'warning');
+			}
 			return self.refreshLists();
 		}).catch(function(err) {
 			showNotice('启动任务失败：' + err.message, 'error');
