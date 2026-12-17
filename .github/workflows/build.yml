@@ -2,6 +2,12 @@ name: Build luci-app-runner (APK & IPK)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：Release 标签名（留空则自动按 Makefile 生成，如 v1.0.0-1）'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -88,3 +94,54 @@ jobs:
             bin/packages/**/packages_ci/luci-app-runner*.${{ matrix.format }}
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download built artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+          mkdir -p release-raw release-assets
+          gh run download "$GITHUB_RUN_ID" --dir release-raw --pattern 'luci-app-runner-*'
+          find release-raw -type f \( -name '*.apk' -o -name '*.ipk' \) -exec cp -f {} release-assets/ \;
+          ls -lh release-assets/
+          test -n "$(find release-assets -type f \( -name '*.apk' -o -name '*.ipk' \))"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -eu
+          cd release-assets
+          sha256sum *.apk *.ipk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            PKG_VERSION="$(sed -n 's/^PKG_VERSION:=//p' Makefile | head -n1 | tr -d '[:space:]')"
+            PKG_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' Makefile | head -n1 | tr -d '[:space:]')"
+            TAG="v${PKG_VERSION}-${PKG_RELEASE}"
+          fi
+          echo "Publishing release tag: $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "luci-app-runner ${TAG}" \
+              --generate-notes
+          fi
