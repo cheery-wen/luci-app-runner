@@ -309,7 +309,7 @@ return view.extend({
 		}
 
 		var envCards = E('div', { class: 'runner-env-grid', id: 'runner-env-grid' }, [
-			this.makeStatCard('插件版本', this.sysInfo.version || '1.0.0-1'),
+			this.makeStatCard('插件版本', this.sysInfo.version || '-'),
 			this.makeStatCard('包管理器', (this.sysInfo.pkg_manager || '未知').toUpperCase()),
 			this.makeStatCard('系统架构', this.sysInfo.arch || '未知'),
 			this.makeStatCard('/overlay 可用空间', formatBytes((this.sysInfo.overlay_avail_kb || 0) * 1024)),
