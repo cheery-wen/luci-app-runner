@@ -675,11 +675,11 @@ run_task_body() {
 						return 1
 					fi
 					rm -rf "$_su_dir" 2>/dev/null || true
-					mkdir -p "$_su_dir" && chmod 0700 "$_su_dir" || {
+					if ! mkdir -p "$_su_dir" || ! chmod 0700 "$_su_dir"; then
 						log_line "[Runner错误] 无法创建自升级临时目录：$_su_dir" || true
 						release_install_lock
 						return 1
-					}
+					fi
 					_su_pkg="$_su_dir/$TARGET_NAME"
 					if ! cp "$TARGET_FILE" "$_su_pkg" || ! chmod 0600 "$_su_pkg"; then
 						rm -rf "$_su_dir" 2>/dev/null || true
