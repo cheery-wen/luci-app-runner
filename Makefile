@@ -41,6 +41,13 @@ endef
 define Package/$(PKG_NAME)/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
+	case "$$1" in
+		upgrade|pre-upgrade)
+			echo "luci-app-runner: info: upgrade detected ($$1); preserving /tmp/luci-runner" >&2
+			rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+			exit 0
+			;;
+	esac
 	if [ -L /tmp/luci-runner ]; then
 		echo "luci-app-runner: warning: /tmp/luci-runner is a symlink, refusing to touch" >&2
 	elif [ -d /tmp/luci-runner ]; then
