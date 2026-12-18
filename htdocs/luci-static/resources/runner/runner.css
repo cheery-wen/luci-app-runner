@@ -332,56 +332,56 @@
 }
 
 /* High-contrast table row action buttons */
-.runner-wrap .runner-actions button.cbi-button {
+.runner-wrap .runner-actions button.cbi-button:not(.cbi-button-apply):not(.cbi-button-reset):not(.cbi-button-remove) {
 	background: #0284c7 !important;
 	background-color: #0284c7 !important;
 	border-color: #0369a1 !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button:hover {
+.runner-wrap .runner-actions button.cbi-button:not(.cbi-button-apply):not(.cbi-button-reset):not(.cbi-button-remove):hover {
 	background: #0369a1 !important;
 	background-color: #0369a1 !important;
 	border-color: #075985 !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-apply {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-apply {
 	background: #16a34a !important;
 	background-color: #16a34a !important;
 	border-color: #15803d !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-apply:hover {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-apply:hover {
 	background: #15803d !important;
 	background-color: #15803d !important;
 	border-color: #166534 !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-reset {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-reset {
 	background: #d97706 !important;
 	background-color: #d97706 !important;
 	border-color: #b45309 !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-reset:hover {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-reset:hover {
 	background: #b45309 !important;
 	background-color: #b45309 !important;
 	border-color: #92400e !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-remove {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-remove {
 	background: #dc2626 !important;
 	background-color: #dc2626 !important;
 	border-color: #b91c1c !important;
 	color: #fff !important;
 }
 
-.runner-wrap .runner-actions button.cbi-button-remove:hover {
+.runner-wrap .runner-actions button.cbi-button.cbi-button-remove:hover {
 	background: #b91c1c !important;
 	background-color: #b91c1c !important;
 	border-color: #991b1b !important;
