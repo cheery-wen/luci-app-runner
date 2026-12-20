@@ -59,8 +59,8 @@ jobs:
       matrix:
         include:
           - format: apk
-            sdk: openwrt-25.12.6
-            sdk_url: https://downloads.openwrt.org/releases/25.12.6/targets/x86/64
+            sdk: openwrt-25.12.7
+            sdk_url: https://downloads.openwrt.org/releases/25.12.7/targets/x86/64
           - format: ipk
             sdk: openwrt-24.10
             sdk_url: ''
