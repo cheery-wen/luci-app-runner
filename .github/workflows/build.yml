@@ -95,26 +95,49 @@ jobs:
           SDK_WORK="${RUNNER_TEMP}/openwrt-sdk-work"
           mkdir -p "$SDK_WORK"
           cd "$SDK_WORK"
+
           wget -q --tries=3 -O sha256sums "${SDK_URL}/sha256sums"
+          test -s sha256sums
+
           SDK_TAR="$(grep -oE 'openwrt-sdk-[^ ]+\.tar\.zst' sha256sums | head -n1)"
           test -n "$SDK_TAR"
+
+          SDK_CHECKSUM="$(awk -v file="$SDK_TAR" '
+            {
+              name = $2
+              sub(/^\*/, "", name)
+              if (name == file) print $1
+            }
+          ' sha256sums)"
+
+          test -n "$SDK_CHECKSUM"
+          test "$(printf '%s\n' "$SDK_CHECKSUM" | wc -l)" -eq 1
+
           echo "Downloading fixed SDK: ${SDK_TAR}"
           wget -q --tries=3 -O "$SDK_TAR" "${SDK_URL}/${SDK_TAR}"
-          grep " \*${SDK_TAR}$" sha256sums | sha256sum -c -
+
+          printf '%s  %s\n' "$SDK_CHECKSUM" "$SDK_TAR" | sha256sum -c -
+
           tar --zstd -xf "$SDK_TAR"
           SDK_DIR="$(find "$SDK_WORK" -maxdepth 1 -mindepth 1 -type d -name 'openwrt-sdk-*' | head -n1)"
           test -n "$SDK_DIR"
+
           cd "$SDK_DIR"
+
           sed \
             -e 's,https://git.openwrt.org/feed/,https://github.com/openwrt/,' \
             -e 's,https://git.openwrt.org/openwrt/,https://github.com/openwrt/,' \
             -e 's,https://git.openwrt.org/project/,https://github.com/openwrt/,' \
             feeds.conf.default > feeds.conf
+
           echo "src-link packages_ci ${FEED_DIR}" >> feeds.conf
+
           ./scripts/feeds update -a
           ./scripts/feeds install -p packages_ci -f luci-app-runner
+
           make defconfig
           make package/luci-app-runner/compile V=s
+
           mkdir -p "${GITHUB_WORKSPACE}/bin"
           cp -a bin/packages "${GITHUB_WORKSPACE}/bin/"
 
